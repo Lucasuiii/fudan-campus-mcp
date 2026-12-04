@@ -1,70 +1,478 @@
+<div align="center">
+
 # Fudan Campus MCP · 复旦校园 MCP
 
-个人自托管 MCP，通过 stdio 向 Codex 等客户端提供复旦校园服务。每位使用者在自己的运行环境登录，使用独立浏览器会话。
+**为复旦大学学生打造的个人自托管校园服务 MCP Server**
 
-这是社区自用项目，与复旦大学官方服务的使用权限各自独立。部分功能需要校园网或学校 WebVPN。
+通过标准 `stdio` 协议，让你的 AI Agent 一句话查询课表、作业 DDL、教学大纲、空教室、图书馆座位、食堂人流与学生云邮箱。
 
-## 功能
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![MCP stdio](https://img.shields.io/badge/MCP-stdio-10A37F)](https://modelcontextprotocol.io/)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-555555)]()
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-| 功能 | 工具 |
-| --- | --- |
-| 教务与日程 | 周课表、普通考试、学期及教学周、公开教务通知、本科开课、个人课程、教学大纲、今日与本周汇总 |
-| eLearning | 当前课程、作业截止及详情、课程公告、课件 |
-| 校园空间 | 教室排课和空教室、图书馆空座、经确认的座位预约 |
-| 校园生活 | 食堂人数 |
-| 学生云邮箱 | 最近邮件、按北京时间收件日期和关键词筛选、按 UID 读信、经确认的纯文本发信 |
+[你可以这样问](#-你可以这样问你的-agent) · [功能与工具](#-功能概览与工具清单) · [快速部署](#-快速开始4-步本地部署) · [接入各大 Agent](#-接入各大-ai-agent--mcp-客户端) · [进阶配置](#-进阶配置自动重登linux-与学生云邮箱) · [FAQ](#-常见问题)
 
-空教室指查询时段未显示排课的教室，现场开放情况以学校安排为准。邮箱检索和正文查询使用 IMAP 只读模式，保留邮件已读状态。查询会区分无记录、需要登录、来源未配置、请求失败、结构变化和部分结果。
+</div>
 
-空教室每次读取并核对当前排课页，楼名和楼栋代码可在专用状态目录复用 6 小时。返回页与已知楼栋映射不符时会重新读取楼栋目录。
+> **免责声明与网络前提**
+> - 本项目为社区开源的自托管工具，运行在你自己的设备或服务器上，**与复旦大学官方服务的账号权限各自独立**。
+> - 每位使用者在本地或自有主机完成 UIS 登录并保存独立会话；部分校内服务（如内网「在线课表」空教室查询）需在校园网或学校官方 WebVPN 下访问。
 
-用 `fudan_academic_overview(view="todo")` 查本周考试与待交作业，平台无法确认提交状态的作业会标为待核对。原日程使用 `view="agenda"`。可用 `window="next_7_days"` 查看含今天的未来 7 天，或用 `window="overdue"` 查看最近 30 天已经逾期的待交与待核对作业。可按课程名或课程代码筛选。
+---
 
-`fudan_elearning_course_updates` 按课程 ID 合并近期公告和作业更新，返回来源链接及各来源状态。课程更新汇总的公告查询最多等待 4 秒，超时可保留已读取的作业。
+## 💬 你可以这样问你的 Agent
 
-`fudan_elearning_course_files` 可按文件名和分页查课件元数据与 Canvas 预览页。`fudan_elearning_assignment_detail` 使用作业列表里的 ID 获取说明、开放和关闭时间、提交方式、平台提供的可提交状态和课程内附件预览页。
+接入后，直接在支持 MCP 的客户端中用自然语言提问即可：
 
-公开排考 PDF 文本缓存 6 小时，响应返回真实抓取时间。
+- **日程与 DDL**：*「帮我看看这周还有哪些课、待交作业和考试，按北京时间排一下。」*
+- **eLearning 课件与动态**：*「查一下这学期数值线性代数最近一周的课程公告、新课件和作业要求。」*
+- **教务开课与通知**：*「搜一下教务处最近的选课通知，顺便查一下数学分析这门课的大纲和考核方式。」*
+- **自习室与图书馆**：*「今天下午 14:00 到 17:00 邯郸三教有哪些空教室？文科馆现在还有哪些区域有空座？」*
+- **座位预约与邮件（需确认）**：*「帮我预约明天 09:00–12:00 文科馆 211 室的 045 号座位」* / *「查一下最近 3 天邮箱里和组会相关的邮件。」*
+- **食堂人流**：*「现在邯郸校区哪个食堂人最少？」*
 
-公开教务通知列表支持标题关键词、发布日期和分页。使用 `fudan_jw_notice_detail` 打开列表中的通知，读取正文和站内附件链接。部分正文需要 UIS。开课查询还可返回课程代码、限选与已选人数、考核方式、授课语言及课程类型，字段以学校公布为准。
+---
 
-## 安装和启动
+## ✨ 功能概览与工具清单
 
-需要 macOS 或 Linux、Python 3.11 以上、uv 和系统安装的 Google Chrome。Linux 还支持位于 `/usr/bin/chromium` 的 Chromium。公开排考的 PDF 补充查询依赖 Poppler 的 `pdftotext`。
+服务端共提供 **23 项工具**，划分为 `academic`、`campus`、`mail` 三个模块，支持按需加载和只读隔离。
+
+| 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
+| :--- | :---: | :--- | :--- | :--- |
+| **`academic`** | 16 | 日程与待办汇总、周课表、个人考试与公开排考、教务通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务公开通知列表无需登录） | 全部只读 |
+| **`campus`** | 4 | 在线课表空教室、图书馆空座查询、图书馆座位预约、食堂实时人数与容量 | 空教室需校园网或 WebVPN；图书馆需 UIS 会话 | 3 只读 + 1 写入（预约需二次确认） |
+| **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
+
+<details>
+<summary><strong>点击展开全部 23 项工具明细（含参数与数据源说明）</strong></summary>
+
+### 1. 教务与日程（`academic` 模块 · 10 项）
+
+| 工具名 | 核心参数 | 属性 | 数据源与说明 |
+| :--- | :--- | :---: | :--- |
+| `fudan_academic_overview` | `window` (`today`/`week`/`next_7_days`/`overdue`), `view` (`agenda`/`todo`), `course_keyword` | 只读 | 聚合课表、个人考试、公开排考与 eLearning 作业截止；`todo` 区分待交与待核对状态 |
+| `fudan_weekly_timetable` | `week`, `semester_id`（可选） | 只读 | 本科个人课表（按教学周与实际北京时间日期返回节次、教室） |
+| `fudan_course_exams` | `include_finished`（默认 `false`） | 只读 | 教务「我的考试」为主，并补充已核实学期的教务公开排考 PDF 条目 |
+| `fudan_jw_semesters` | 无 | 只读 | 本科教务学期列表、学期 ID、首个教学周周一与当前学期 |
+| `fudan_jw_teaching_week` | `day`（默认今天）, `semester_id` | 只读 | 按北京时间定位指定日期所属教学周及周一至周日范围 |
+| `fudan_jw_selected_courses` | `semester_id`（可选） | 只读 | 当前或指定学期已排课课程与教学班代码 |
+| `fudan_jw_lessons` | `keyword`, `semester_id`, `page`, `size` | 只读 | 本科全校开课查询（教学班 ID、教师、学分、限选/已选人数、考核方式、授课语言等） |
+| `fudan_jw_syllabus` | `lesson_id` | 只读 | 读取指定教学班的教学大纲与考核方式 |
+| `fudan_jw_notices` | `keyword`, `since`, `limit`, `pages`（最多 5 页） | 只读 | 教务处公开通知列表（**无需登录**），返回标题、日期与原文链接 |
+| `fudan_jw_notice_detail` | `url` | 只读 | 教务通知正文与同站附件链接（部分正文需 UIS 登录） |
+
+### 2. eLearning / Canvas（`academic` 模块 · 6 项）
+
+| 工具名 | 核心参数 | 属性 | 数据源与说明 |
+| :--- | :--- | :---: | :--- |
+| `fudan_elearning_courses` | 无 | 只读 | 列出当前账号在 eLearning 的课程与 `course_id` |
+| `fudan_elearning_assignments` | `course_id` | 只读 | 指定课程的作业列表与北京时间截止时间 |
+| `fudan_elearning_assignment_detail` | `course_id`, `assignment_id` | 只读 | 作业详细说明、提交方式、开放/关闭时间、可提交状态与附件 |
+| `fudan_elearning_announcements` | `course_id`, `since`（可选） | 只读 | 课程公告与纯文本摘要 |
+| `fudan_elearning_course_updates` | `course_id`, `since`（默认近 7 天） | 只读 | 合并查询指定课程近期公告与更新的作业 |
+| `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
+
+### 3. 校园空间与生活（`campus` 模块 · 4 项）
+
+| 工具名 | 核心参数 | 属性 | 数据源与说明 |
+| :--- | :--- | :---: | :--- |
+| `fudan_classroom_availability` | `day`, `building`, `room`, `start_period`/`end_period` 或 `start_time`/`end_time` | 只读 | 复旦内网「在线课表」，列出无排课、已排课及状态未知教室 |
+| `fudan_library_seats` | `day`, `area_id`, `library_name`, `start_time`, `end_time`, `limit` | 只读 | 图书馆空间预约系统，支持分步查馆区、时段与空座 |
+| `fudan_library_book_seat` | `day`, `area_id`, `start_time`, `end_time`, `seat`, `confirm` | **写入** | 提交图书馆普通座位预约；必须传 `confirm=true` 才真实提交 |
+| `fudan_canteen_crowd` | `campus`（`邯郸`/`枫林`/`江湾`/`张江`） | 只读 | 复旦「食堂情况」实时就餐人数、容量与占用比例 |
+
+### 4. 学生云邮箱（`mail` 模块 · 3 项）
+
+| 工具名 | 核心参数 | 属性 | 数据源与说明 |
+| :--- | :--- | :---: | :--- |
+| `fudan_student_inbox` | `limit`, `day` 或 `start_day`/`end_day`, `keyword` | 只读 | IMAP `BODY.PEEK` 只读检索，保留邮件未读状态（单次扫描上限 200 封） |
+| `fudan_student_mail_read` | `uid` | 只读 | 只读获取指定邮件正文摘要，保留已读状态 |
+| `fudan_student_mail_send` | `to`, `subject`, `body`, `confirm`, `cc` | **写入** | 通过学校 SMTP 发送纯文本邮件；必须经用户授权并传 `confirm=true` |
+
+</details>
+
+---
+
+## 🚀 快速开始（4 步本地部署）
+
+### 第 1 步：准备运行环境
+
+| 依赖项 | 最低要求 | macOS 安装示例 | Ubuntu / Debian 安装示例 |
+| :--- | :--- | :--- | :--- |
+| **Python** | 3.11 及以上 | `brew install python@3.12` | `sudo apt install python3 python3-venv` |
+| **uv** | 最新版包管理器 | `brew install uv` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| **浏览器** | Google Chrome 或 Chromium | 安装桌面版 [Google Chrome](https://www.google.com/chrome/) | 安装 Google Chrome 或 `sudo apt install chromium` |
+| **Poppler**（可选） | 提供 `pdftotext`（用于公开排考 PDF 补充） | `brew install poppler` | `sudo apt install poppler-utils` |
+
+> **说明**：若未安装 `pdftotext`，个人课表与教务「我的考试」等核心功能仍可正常使用，仅跳过公开排考 PDF 补充解析。
+
+---
+
+### 第 2 步：克隆项目并同步依赖
 
 ```sh
+git clone https://github.com/Lucasuiii/fudan-campus-mcp.git
+cd fudan-campus-mcp
 uv sync --locked
-uv run --no-sync python -m unittest discover -s tests
-./deploy/stdio
 ```
 
-把 [Codex 示例](deploy/codex.toml.example) 合并到客户端配置，并将其中的路径改为本机项目路径。SSH 使用同一个 stdio 入口，将项目和浏览器安装在远端，由该运行账户保存会话。远端首次登录需要一个通过私有连接可访问的桌面。
+可选：运行单元测试验证环境是否就绪：
 
-Codex 示例只加载 `academic`，包含教务和 eLearning 的 16 个查询工具。可重复传入 `--module` 加载更多模块，例如 `./deploy/stdio --module academic --module campus`。
+```sh
+uv run --no-sync python -m unittest discover -s tests
+```
 
-| 模块 | 范围 |
-| --- | --- |
-| `academic` | 教务、课务汇总和 eLearning |
-| `campus` | 空教室、图书馆座位和食堂 |
-| `mail` | 学生云邮箱查询，需要独立的客户端专用凭据 |
+---
 
-示例启动脚本只注册只读工具。省略模块参数可加载所有默认查询工具，另可用 `--student-mail` 在全量入口同时启用查信和读信。自用实例需要写入能力时，从项目目录运行 `uv run --no-sync python -m fdu_mcp serve --student-mail`，使用前确认预约详情或收件人、主题和正文。
+### 第 3 步：首次登录与会话初始化
 
-## 登录和会话
+项目使用独立的专用浏览器 Profile 保存学校会话，不会读取你日常浏览器的 Cookie 或密码。请在项目根目录执行：
 
-1. 在实际运行 MCP 的机器上执行 `uv run --no-sync python -m fdu_mcp login`。Mac 可改用 `./deploy/login-mac`，脚本会把专用状态目录加入 Time Machine 排除范围。
-2. 在弹出的专用浏览器完成复旦 UIS 登录。看到本科个人课表后回到终端输入 `jwgl`。
-3. 内网空教室需要 WebVPN 时，以 `login --webvpn` 启动，在学校页面登录。浏览器保持打开时先通过 MCP 成功查询一次空教室，以保存 WebVPN 会话。图书馆以 `login --library` 启动，进入首页后输入 `library`。
-4. 输入 `done` 关闭登录浏览器。服务器优先复用仍有效的会话；学校要求验证码或二次验证时请在专用浏览器中完成。
+```sh
+# macOS（推荐：自动为会话目录设置 Time Machine 备份排除）
+./deploy/login-mac
 
-专用状态目录在 macOS 为 `~/Library/Application Support/fudan-course-mcp`，在 Linux 为 `~/.local/state/fudan-course-mcp`。该目录应由运行账户独占，并排除在备份和共享范围之外。清除专用浏览器会话可运行 `uv run --no-sync python -m fdu_mcp clear-session --yes`。凭据和会话各自管理。
+# Linux 或通用方式
+uv run --no-sync python -m fdu_mcp login
+```
 
-Linux 的可选加密凭据助手在 [deploy](deploy/)。助手按专用账户 `fdu-mcp` 与安装路径 `/opt/fudan-course-mcp` 配置。配置时应由管理员保管助手及 sudoers 文件，以 `visudo` 校验权限配置。邮箱用学校邮箱客户端专用密码，使用 `rn-credentials-admin.py store-mail` 接收账户与密码的 JSON 标准输入。通过受控的交互输入提供资料，避免写入命令行参数、日志和文件。可在邮箱侧撤销客户端专用密码，也可由管理员运行 `remove-mail` 移除本机加密凭据。
+在弹出的专用浏览器及终端中，按你要使用的模块完成登记：
 
-## 许可证
+1. **教务 & eLearning**：在浏览器完成复旦 UIS 登录，待页面显示**本科个人课表**后，回到原终端输入 `jwgl` 并回车（看到 `已确认入口` 即成功）。
+2. **校外使用 WebVPN 访问内网空教室**（可选）：改用 `login --webvpn` 启动登录，**保持专用浏览器窗口不要关闭**，通过 MCP 成功查询一次空教室以保存网关会话。
+3. **图书馆座位查询 / 预约**（可选）：改用 `login --library` 启动，在浏览器进入图书馆空间预约首页后，回到终端输入 `library` 并回车保存会话。
+4. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
 
-本项目采用 [MIT 许可证](LICENSE)。
+> **关于登录保持**：关闭浏览器后，只要学校会话仍有效即可直接查询；若遇到会话过期，且未配置自动重登或触发了验证码 / 二次验证，再次运行 `login` 即可。
 
-## 致谢
+---
 
-感谢 [DanXi](https://github.com/DanXi-Dev/DanXi) 和 [fdu-cli](https://github.com/sjy0630/fdu-cli) 提供校园服务接入和工具设计参考。
+### 第 4 步：选择启动方式与权限模式
+
+本项目提供两种启动方式，区别在于是否允许执行**写入操作**（图书馆预约、发送邮件）：
+
+| 使用场景 | 启动命令 | 暴露工具数 | 适用情况 |
+| :--- | :--- | :---: | :--- |
+| **只读 · 仅教务与 eLearning** | `./deploy/stdio --module academic` | 16 | **最推荐新手起步**，工具少、上下文占用低 |
+| **只读 · 教务 + 校园空间** | `./deploy/stdio --module academic --module campus`（或无参数 `./deploy/stdio`） | 19 | 需查空教室、图书馆空座与食堂人流 |
+| **只读 · 含邮箱查信/读信** | `./deploy/stdio --student-mail` | 21 | 已配置邮箱凭据，允许 Agent 检索并读取邮件 |
+| **读写 · 含图书馆预约** | `uv run --no-sync python -m fdu_mcp serve` | 20 | 需要 Agent 帮忙预约图书馆座位（仍需 `confirm=true`） |
+| **读写 · 全功能（含发信）** | `uv run --no-sync python -m fdu_mcp serve --student-mail` | 23 | 开放全部查询 + 图书馆预约 + 学生邮箱收发 |
+| **极简 · 仅课表与考试** | `uv run --no-sync python -m fdu_mcp serve --course-only` | 2 | 只保留周课表与考试查询 |
+
+> **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆预约与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
+
+---
+
+## 🔌 接入各大 AI Agent / MCP 客户端
+
+请将下方配置中的 `/绝对路径/to/fudan-campus-mcp` 替换为你本机的实际仓库路径（可在项目目录执行 `pwd` 查看）。由于涉及浏览器及学校站点跳转，建议将工具调用超时设为 **90 秒及以上**。
+
+### 1. Claude Code（CLI）
+
+直接使用命令行注册（推荐先从只读 `academic` 模块或完整只读入口开始）：
+
+```sh
+# 只读模式（教务 + 校园空间，19 个工具）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio
+
+# 若只需教务与 eLearning（16 个工具）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic
+
+# 全功能读写模式（含图书馆预约与邮箱，需提前完成对应配置）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/.venv/bin/python -m fdu_mcp serve --student-mail
+```
+
+或者在项目根目录创建 `.mcp.json`（与团队或跨工具共享时注意不要提交个人路径）：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 2. Claude Desktop
+
+打开 Claude Desktop 配置文件：
+- **macOS**：`~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Linux**：`~/.config/Claude/claude_desktop_config.json`
+
+添加如下配置并重启 Claude Desktop：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 3. OpenAI Codex（CLI / Desktop App）
+
+编辑 `~/.codex/config.toml`（仓库内同时提供模板 [deploy/codex.toml.example](deploy/codex.toml.example)）：
+
+```toml
+[mcp_servers.fudan_campus]
+command = "/绝对路径/to/fudan-campus-mcp/deploy/stdio"
+args = ["--module", "academic"]
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+```
+
+> 若需开放全部默认只读工具（教务 + 校园空间），删除 `args` 一行即可；若需开放图书馆预约或邮件工具，参考上文[权限对照表](#第-4-步选择启动方式与权限模式)修改 `command` 与 `args`。
+
+---
+
+### 4. Cursor
+
+编辑全局配置 `~/.cursor/mcp.json`（或当前工作区 `.cursor/mcp.json`），在 Cursor Settings → **MCP** 中刷新启用：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 5. VS Code（GitHub Copilot Agent Mode）
+
+在工作区创建 `.vscode/mcp.json`（或通过 Command Palette 运行 `MCP: Open User Configuration`）：
+
+```json
+{
+  "servers": {
+    "fudan-campus": {
+      "type": "stdio",
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 6. Windsurf / Antigravity / Cline / Cherry Studio 等其他客户端
+
+所有支持标准 `stdio` 的客户端均可采用以下通用 JSON 配置：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+若使用图形化设置界面（如 **Cherry Studio**），按以下字段填写即可：
+- **类型（Type）**：`STDIO`
+- **命令（Command）**：`/绝对路径/to/fudan-campus-mcp/deploy/stdio`
+- **参数（Arguments）**：每行一个，例如 `--module`、换行 `academic`
+
+---
+
+### 7. 进阶：接入远端 Linux 服务器（SSH stdio）
+
+如果你的环境部署在一台远端 Linux 主机（例如校园网内主机或固定 VPS）上，无需暴露公网 HTTP 端口，可直接通过 SSH 通道拉起远端 stdio：
+
+<details>
+<summary><strong>点击查看 SSH stdio 配置示例（以 Codex / 通用 JSON 为例）</strong></summary>
+
+1. 确保在远端主机已完成依赖安装、首次桌面登录（可通过 SSH 转发 X11 / 临时 VNC 完成）及密钥免密登录（`BatchMode=yes`）。
+2. 在本机客户端配置中用 `ssh` 作为启动命令：
+
+**OpenAI Codex（`~/.codex/config.toml`）：**
+
+```toml
+[mcp_servers.fudan_campus]
+command = "/usr/bin/ssh"
+args = [
+  "-T",
+  "-o", "BatchMode=yes",
+  "your-ssh-host-alias",
+  "/opt/fudan-course-mcp/deploy/stdio"
+]
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+```
+
+**Claude Desktop / Cursor / 通用 JSON：**
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/usr/bin/ssh",
+      "args": [
+        "-T",
+        "-o", "BatchMode=yes",
+        "your-ssh-host-alias",
+        "/opt/fudan-course-mcp/deploy/stdio"
+      ]
+    }
+  }
+}
+```
+
+</details>
+
+---
+
+## 🔐 进阶配置（自动重登、Linux 与学生云邮箱）
+
+<details>
+<summary><strong>macOS：配置系统钥匙串（Keychain）实现 UIS 自动重登</strong></summary>
+
+当学校会话过期并跳转回官方 UIS 登录页时，允许工具自动读取本机钥匙串并提交一次登录（若页面出现验证码或二次确认，仍需运行 `./deploy/login-mac` 人工完成）：
+
+```sh
+# 1. 编译本机钥匙串助手
+./deploy/build-keychain-mac
+
+# 2. 在无回显的终端提示中存入复旦学号与密码
+uv run --no-sync python -m fdu_mcp store-login
+
+# 如需移除钥匙串中的凭据
+uv run --no-sync python -m fdu_mcp forget-login
+```
+
+> 自动重登仅在未触发验证码且未存在失败冷却标记时执行一次；手动登录并输入 `jwgl` 后会自动重置冷却标记。
+
+</details>
+
+<details>
+<summary><strong>Linux：使用 systemd-creds 托管加密凭据与 sudoers 隔离</strong></summary>
+
+仓库 [deploy/](deploy/) 目录提供了适用于 Linux 服务账户的凭据托管脚手架（默认按专用用户 `fdu-mcp` 与安装目录 `/opt/fudan-course-mcp` 编写）：
+
+- [deploy/rn-credentials-admin.py](deploy/rn-credentials-admin.py)：使用 `systemd-creds --with-key=host` 将凭据加密写入 `/var/lib/fudan-mcp-secrets/`（权限 `0700` / `0600`）。
+- [deploy/read-rn-credential](deploy/read-rn-credential) 与 [deploy/read-rn-mail-credential](deploy/read-rn-mail-credential)：仅供服务账户只读解密调用。
+- [deploy/rn-credentials.sudoers](deploy/rn-credentials.sudoers) 与 [deploy/rn-mail-credential.sudoers](deploy/rn-mail-credential.sudoers)：限制普通服务账户仅可执行固定读取脚本（配置后请用 `visudo -cf` 校验语法）。
+
+**写入 UIS 登录凭据示例（由管理员执行，通过 stdin 传入单行 JSON，避免进入 shell 历史）：**
+
+```sh
+sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py store
+# 在标准输入提供 {"username": "学号", "password": "密码"} 后按 Ctrl+D
+
+# 移除凭据
+sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
+```
+
+</details>
+
+<details>
+<summary><strong>学生云邮箱（@m.fudan.edu.cn）配置指南</strong></summary>
+
+1. 登录复旦学生云邮箱网页端，在设置中开启 **IMAP/SMTP 服务**，并生成一个**客户端专用密码**（请勿直接使用 UIS 主密码）。
+2. 学生云邮箱模块当前通过 Linux 凭据助手读取加密存储的邮箱账户与客户端专用密码：
+   ```sh
+   sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py store-mail
+   # 在标准输入提供 {"username": "你的学号@m.fudan.edu.cn", "password": "客户端专用密码"} 后按 Ctrl+D
+   ```
+   若需停用，除了运行 `remove-mail`，也可直接在网页端邮箱设置中撤销该客户端专用密码。
+3. 启动 MCP 时传入 `--student-mail`（只读模式下仅启用收件箱检索和读信；直接运行 `serve --student-mail` 则同时开放纯文本发信）。
+4. **隐私保障**：收件箱查询与读信均使用 IMAP 只读模式和 `BODY.PEEK`，不会将未读邮件标为已读。
+
+</details>
+
+---
+
+## 🧭 返回状态与缓存机制
+
+所有工具均返回结构化状态码与北京时间抓取时间（`fetched_at`），便于 Agent 准确判断是否需要重试或提示用户：
+
+| 状态码 | 含义与建议处理 |
+| :--- | :--- |
+| `ok` | 查询成功并获取到结果 |
+| `empty` | 请求成功，但当前查询范围内无记录 |
+| `login_required` | 学校会话已过期或需要人工验证，请运行 `login` 重新登录 |
+| `unsupported` | 对应模块或凭据尚未配置（例如未配置邮箱客户端专用密码） |
+| `request_failed` | 网络超时、HTTP 异常或专用浏览器正被另一进程占用 |
+| `structure_changed` | 已拿到页面或接口响应，但学校页面结构变化导致解析失败 |
+| `invalid_input` | 参数格式有误，或高危写操作未传入用户确认 `confirm=true` |
+| `partial` | 仅部分数据源成功（如邮箱关键词扫描达到 200 封上限，或发信仅部分收件人成功） |
+| `delivery_unknown` / `booking_unknown` | 提交过程中连接中断，**请先到学校官方系统核对结果，避免重复提交** |
+
+**本地缓存策略**：
+- 个人课表、作业、公告、食堂与邮箱均为**实时读取**，不做陈旧数据兜底。
+- 仅**空教室楼栋目录**与**教务处公开排考 PDF 解析文本**会在本地状态目录缓存 **6 小时**，以减少重复下载耗时；所有结果均附带真实 `fetched_at`。
+
+---
+
+## 🔒 隐私与安全
+
+- **独立会话沙箱**：浏览器数据存放在专用状态目录（macOS：`~/Library/Application Support/fudan-course-mcp`；Linux：`~/.local/state/fudan-course-mcp`），权限强制 `0700`，已禁用自动填充、密码管理器与云同步，macOS 通过 `./deploy/login-mac` 自动排除 Time Machine 备份。
+- **最小权限原则**：[deploy/stdio](deploy/stdio) 默认启用 `--read-only`，且支持通过 `--module` 隔离不使用的能力。
+- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
+- **一键清除本地会话**：
+
+  ```sh
+  # 需先关闭登录中的专用浏览器
+  uv run --no-sync python -m fdu_mcp clear-session --yes
+  ```
+
+---
+
+## ❓ 常见问题
+
+<details>
+<summary><strong>1. 为什么在客户端里第一次调用工具经常超时？</strong></summary>
+
+- 首次冷启动 Chromium 或同时聚合教务 + eLearning（如 `fudan_academic_overview`）时，学校站点跳转可能需要 15–35 秒。
+- 请务必将客户端的工具超时（如 Codex 的 `tool_timeout_sec`）设为 **90 秒或更高**。
+
+</details>
+
+<details>
+<summary><strong>2. 提示 login_required 或遇到验证码怎么办？</strong></summary>
+
+- 在运行 MCP 的机器上重新执行 `./deploy/login-mac`（或 `uv run --no-sync python -m fdu_mcp login`），在弹出的浏览器中人工完成验证码、扫码或二次验证。
+- 看到个人课表后输入 `jwgl`，再输入 `done` 退出即可继续使用。
+
+</details>
+
+<details>
+<summary><strong>3. 校外查空教室提示无法连接怎么办？</strong></summary>
+
+- 复旦「在线课表」仅限校内网或学校 WebVPN 访问。校外使用时，请用 `uv run --no-sync python -m fdu_mcp login --webvpn` 登录学校 WebVPN，并在保持该浏览器开启时先让 Agent 查一次空教室以建立网关会话。
+
+</details>
+
+<details>
+<summary><strong>4. 为什么没有返回公开排考补充信息？</strong></summary>
+
+- 公开排考 PDF 解析依赖 Poppler 的 `pdftotext` 命令。请确认本机已安装 `poppler`（macOS）或 `poppler-utils`（Linux）。缺少该工具不会影响个人教务考试查询。
+
+</details>
+
+---
+
+## 📄 许可证与致谢
+
+- 本项目基于 [MIT License](LICENSE) 开源。
+- 校园服务接口调研与工具设计参考了以下优秀开源项目：
+  - [DanXi](https://github.com/DanXi-Dev/DanXi)
+  - [fdu-cli](https://github.com/sjy0630/fdu-cli)
