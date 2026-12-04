@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+folder=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+state="$HOME/Library/Application Support/fudan-course-mcp"
+umask 077
+mkdir -p "$state"
+chmod 700 "$state"
+/usr/bin/tmutil addexclusion "$state"
+cd "$folder"
+exec .venv/bin/python -m fdu_mcp login "$@"

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+folder=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+state="$HOME/Library/Application Support/fudan-course-mcp"
+umask 077
+mkdir -p "$state"
+chmod 700 "$state"
+scratch=$(mktemp -d "$state/keychain-build.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+/usr/bin/swiftc -o "$scratch/keychain-helper" "$folder/native/keychain.swift"
+chmod 700 "$scratch/keychain-helper"
+mv -f "$scratch/keychain-helper" "$state/keychain-helper"

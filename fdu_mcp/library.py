@@ -1,0 +1,405 @@
+"""Regular library seats via the official H5 and its UIS session."""
+import asyncio
+import os
+import re
+import stat
+import tempfile
+from contextlib import suppress
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlencode
+
+import httpx
+from pydantic import BaseModel
+
+from . import browser, credentials, live
+from .parsers import SourceError, Status, TZ
+
+ORIGIN = "https://libsrs.fudan.edu.cn"
+H5 = ORIGIN + "/h5/index.html"
+HOME = H5 + "#/home?"
+CONFIRM_PATH = "/api/Seat/confirm"
+
+SESSION_FILE = "library-session.token"
+LOGIN_ATTEMPT = "library-login.pending"
+LIST_PATH = "/reserve/index/list"
+DATE_PATH = "/api/Seat/date"
+SEAT_PATH = "/api/Seat/seat"
+
+
+class Area(BaseModel):
+    id: str
+    library: str | None = None
+    floor: str | None = None
+    room: str
+
+
+class Slot(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    bookable: bool
+
+
+class Result(BaseModel):
+    status: Status | Literal["unavailable", "rejected", "booking_unknown"]
+    message: str
+    source: str = HOME
+    fetched_at: datetime | None = None
+    areas: list[Area] | None = None
+    slots: list[Slot] | None = None
+    area: Area | None = None
+    slot: Slot | None = None
+    available_seats: list[str] | None = None
+    available_count: int | None = None
+    booked_seat: str | None = None
+
+
+def structure_error() -> SourceError:
+    return SourceError("structure_changed", "无法识别图书馆座位系统的页面或响应。")
+
+
+def login_required() -> SourceError:
+    return SourceError("login_required", "需要重新登录。请在 MCP 运行环境的专用浏览器打开图书馆空间预约系统并完成复旦 UIS 验证。")
+
+
+def require_list(data):
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise structure_error()
+    return data
+
+
+def label(row):
+    value = row.get("name")
+    if not isinstance(value, str) or not value.strip():
+        raise structure_error()
+    return value.strip()
+
+
+def optional_label(row, *keys):
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def areas_from(data) -> list[Area]:
+    areas = []
+    for room in require_list(data):
+        category = optional_label(room, "type_name")
+        if category is None:
+            raise structure_error()
+        if category != "普通座位":
+            continue
+        area_id = str(room.get("id", ""))
+        if not re.fullmatch(r"[0-9]{1,16}", area_id):
+            raise structure_error()
+        room_name = optional_label(room, "name", "nameMerge")
+        if room_name is None:
+            raise structure_error()
+        areas.append(Area(
+            id=area_id, library=optional_label(room, "premisesName", "premises_name", "building_name"),
+            floor=optional_label(room, "storeyName", "storey_name", "floor_name"), room=room_name,
+        ))
+    if len({area.id for area in areas}) != len(areas):
+        raise structure_error()
+    return areas
+
+
+def time_label(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", value):
+        raise structure_error()
+    return value[:5]
+
+
+def slots_from(data, day: str):
+    dates = [row for row in require_list(data) if row.get("day") == day]
+    if not dates:
+        return []
+    if len(dates) != 1:
+        raise structure_error()
+    slots = []
+    for row in require_list(dates[0].get("times")):
+        if not row.get("start") or not row.get("end"):
+            if str(row.get("status")) == "1":
+                raise structure_error()
+            continue  # no advertised clock time
+        start, end = time_label(row["start"]), time_label(row["end"])
+        if start >= end:
+            continue
+        slot = Slot(starts_at=datetime.fromisoformat(f"{day}T{start}").replace(tzinfo=TZ),
+                    ends_at=datetime.fromisoformat(f"{day}T{end}").replace(tzinfo=TZ),
+                    bookable=str(row.get("status")) == "1")
+        slots.append((slot, row))
+    return slots
+
+
+def free_seats(data) -> list[str]:
+    rows = require_list(data)
+    if any("status" not in row or "in_label" not in row for row in rows):
+        raise structure_error()
+    seats = [label(row) for row in rows
+             if str(row.get("status")) == "1" and str(row.get("in_label")) == "1"]
+    if len(set(seats)) != len(seats):
+        raise structure_error()
+    return seats
+
+
+async def ready(page, root: Path):
+    response = await browser.navigate(page, HOME, inspect_auth=False)
+    if not response.ok:
+        raise SourceError("request_failed", f"图书馆预约系统返回 HTTP {response.status}。")
+    submitted = False
+    previous_attempt = (root / LOGIN_ATTEMPT).exists()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 34
+    while loop.time() < deadline:
+        if "/pageVerify" in page.url and page.url.startswith(H5):
+            raise login_required()
+        # UIS and the H5 can replace the document between inspection and evaluation.
+        with suppress(browser.BrowserError):
+            if credentials.uis_sign_in(page.url) and not submitted:
+                if await page.locator(credentials.VERIFY_SELECTOR).count():
+                    raise login_required()
+                if previous_attempt and await page.locator(credentials.ACCOUNT_SELECTOR).count():
+                    raise login_required()
+                submitted = await credentials.submit_password(page, root, keyboard=True, attempt_file=LOGIN_ATTEMPT)
+            if page.url.startswith(H5) and await page.evaluate("Boolean(sessionStorage.getItem('token'))"):
+                return
+        await page.wait_for_timeout(250)
+    if browser.auth_url(page.url) or (page.url.startswith(H5) and "#/login" in page.url):
+        raise login_required()
+    raise SourceError("request_failed", "图书馆未在 UIS 回跳后建立预约会话。")
+
+
+def load_token(root: Path) -> str | None:
+    path = root / SESSION_FILE
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r", encoding="utf-8") as file:
+            metadata = os.fstat(file.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
+                return None
+            return valid_token(file.read(4097))
+    except (OSError, UnicodeError):
+        return None
+
+
+def valid_token(value) -> str | None:
+    if isinstance(value, str) and 1 <= len(value) <= 4096 and value.isascii() and value.isprintable() and " " not in value:
+        return value
+    return None
+
+
+def save_token(root: Path, token: str):
+    with tempfile.NamedTemporaryFile(dir=root, mode="w", encoding="utf-8", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(token)
+            file.flush()
+            temporary.replace(root / SESSION_FILE)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+async def read_api(client, token: str, path: str, payload):
+    authorization = "bearer" + token
+    response = await client.post(
+        ORIGIN + path,
+        json={**payload, "authorization": authorization},
+        headers={"authorization": authorization, "lang": "zh", "Origin": ORIGIN,
+                 "Referer": H5, "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"},
+    )
+    if response.status_code == 401:
+        raise login_required()
+    if not response.is_success:
+        raise SourceError("request_failed", f"图书馆预约系统查询返回 HTTP {response.status_code}。")
+    try:
+        result = response.json()
+    except ValueError:
+        raise structure_error() from None
+    if not isinstance(result, dict) or "code" not in result:
+        raise structure_error()
+    code = str(result["code"])
+    if code in {"401", "10001"}:
+        raise login_required()
+    if code != ("0" if path == LIST_PATH else "1"):
+        raise SourceError("request_failed", "图书馆座位系统未接受查询。")
+    if "data" not in result:
+        raise structure_error()
+    return result["data"]
+
+
+async def list_areas(client, token, day):
+    rows = []
+    page_size = 50
+    for page_number in range(1, 11):
+        data = await read_api(client, token, LIST_PATH,
+                              {"id": 1, "date": day, "page": page_number, "size": page_size})
+        if not isinstance(data, dict):
+            raise structure_error()
+        chunk = require_list(data.get("list"))
+        rows.extend(chunk)
+        try:
+            count = int(data["count"])
+        except (ValueError, TypeError, KeyError):
+            raise structure_error() from None
+        if len(rows) >= count:
+            return areas_from(rows)
+        if not chunk:
+            raise structure_error()
+    raise SourceError("request_failed", "图书馆区域列表超出查询范围。")
+
+
+async def submit(page, request, slot: Slot) -> Result:
+    query = urlencode({"date": request.day, "area": request.area_id})
+    await page.goto(H5 + "#/seat-select?" + query, wait_until="domcontentloaded", timeout=12000)
+    start, end = slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")
+    period = page.locator(".reg-time").filter(has_text=re.compile(rf"^\s*{start}\s*-\s*{end}\s*$"))
+    try:
+        await period.wait_for(timeout=10000)
+        if await period.evaluate("(node) => node.classList.contains('disabledTag')"):
+            return Result(status="unavailable", message="学校页面显示该时段已经不可预约。")
+        await period.click(timeout=3000)
+        await page.get_by_text(re.compile(r"^(列表模式|List mode)$")).click(timeout=3000)
+        seat_name = re.compile(rf"^\s*{re.escape(request.seat)}\s*$")
+        await page.locator(".grid-seat .btn").filter(has_text=seat_name).click(timeout=4500)
+        await page.locator(".grid-seat .btn.active").filter(has_text=seat_name).wait_for(timeout=2000)
+        button = page.locator("button.confirm")
+        if not await button.count() or not await button.is_enabled(timeout=2000):
+            return Result(status="unavailable", message="学校页面当前不允许提交该座位的预约。")
+    except browser.BrowserError:
+        if browser.auth_url(page.url) or "/pageVerify" in page.url:
+            raise login_required() from None
+        return Result(status="unavailable", message="无法在学校页面确认该时段和座位仍可预约。")
+
+    try:
+        async with page.expect_response(
+            lambda response: response.url == ORIGIN + CONFIRM_PATH and response.request.method == "POST",
+            timeout=12000,
+        ) as event:
+            await button.click(timeout=3000)
+        response = await event.value
+        if response.ok:
+            payload = await response.json()
+            if isinstance(payload, dict) and str(payload.get("code")) == "1":
+                return Result(status="ok", message="学校已确认预约成功。", booked_seat=request.seat)
+            if isinstance(payload, dict) and str(payload.get("code")) == "10001":
+                raise login_required()
+            if isinstance(payload, dict) and payload.get("code") is not None:
+                return Result(status="rejected", message="学校拒绝了预约。请在预约系统查看详情。")
+    except (browser.BrowserError, ValueError):
+        pass
+    return Result(status="booking_unknown", message="未能确认提交结果。请先在学校系统查看当前预约，避免重复提交。")
+
+
+async def lookup(client, token, request, *, page=None) -> Result:
+    all_areas = await list_areas(client, token, request.day)
+    if request.area_id is None:
+        if request.library:
+            all_areas = [area for area in all_areas
+                         if request.library in (area.library or "") or request.library in area.room]
+        return Result(status="ok" if all_areas else "empty", message="图书馆区域列表。",
+                      areas=all_areas, fetched_at=datetime.now(TZ))
+    area = next((area for area in all_areas if area.id == request.area_id), None)
+    if area is None:
+        return Result(status="empty", message="该日期未列出此座位区域。", fetched_at=datetime.now(TZ))
+    choices = slots_from(await read_api(client, token, DATE_PATH, {"build_id": area.id}), request.day)
+    if request.start_time is None:
+        return Result(status="ok" if choices else "empty", message="学校提供的可选时段。",
+                      area=area, slots=[slot for slot, _ in choices], fetched_at=datetime.now(TZ))
+    matches = [(slot, row) for slot, row in choices if
+               (slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M"))
+               == (request.start_time, request.end_time)]
+    if len(matches) > 1:
+        raise structure_error()
+    if not matches or not matches[0][0].bookable:
+        return Result(status="unavailable", message="学校未开放该时段。", area=area,
+                      slots=[slot for slot, _ in choices], fetched_at=datetime.now(TZ))
+    slot, row = matches[0]
+    if not re.fullmatch(r"[0-9]{1,20}", str(row.get("id", ""))):
+        raise structure_error()
+    seats = free_seats(await read_api(client, token, SEAT_PATH, {
+        "area": area.id, "segment": row["id"], "day": request.day,
+        "startTime": row["start"], "endTime": row["end"],
+    }))
+    details = {"area": area, "slot": slot, "fetched_at": datetime.now(TZ)}
+    if request.seat is None:
+        return Result(status="ok" if seats else "empty", message="学校当前标为可选的座位。",
+                      available_count=len(seats), available_seats=seats[:request.limit], **details)
+    if request.seat not in seats:
+        return Result(status="unavailable", message="该座位已不在学校可选列表中。", **details)
+    result = await submit(page, request, slot)
+    return result.model_copy(update=details)
+
+
+
+async def save_from_page(page, root: Path):
+    if not page.url.startswith(H5):
+        raise login_required()
+    token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+    if token is None:
+        raise login_required()
+    async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+        await read_api(client, token, LIST_PATH,
+                       {"id": 1, "date": datetime.now(TZ).date().isoformat(), "page": 1, "size": 1})
+    save_token(root, token)
+    credentials.reset_attempt(root, attempt_file=LOGIN_ATTEMPT)
+
+
+async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
+    page = await context.new_page()
+    try:
+        await ready(page, root)
+        token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+        if token is None:
+            raise login_required()
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            result = await lookup(client, token, request, page=page)
+        with suppress(OSError):
+            save_token(root, token)
+            credentials.reset_attempt(root, attempt_file=LOGIN_ATTEMPT)
+        return result
+    except SourceError as error:
+        return Result(status=error.status, message=str(error))
+    except (browser.BrowserError, httpx.HTTPError, OSError, TimeoutError):
+        return Result(status="request_failed", message="图书馆预约系统连接失败或超时。")
+    finally:
+        with suppress(browser.BrowserError):
+            await page.close()
+
+
+async def query(request: live.LibraryQuery) -> Result:
+    try:
+        date.fromisoformat(request.day)
+    except ValueError:
+        return Result(status="invalid_input", message="请提供有效的预约日期。")
+    try:
+        if (request.start_time is None) != (request.end_time is None) or (
+            request.start_time is not None and (request.area_id is None or request.start_time >= request.end_time)
+        ):
+            return Result(status="invalid_input", message="请提供区域 ID 及有效的起止时刻，或省略时间以查询时段。")
+        if request.seat is not None and (
+            not request.confirm or request.area_id is None or request.start_time is None
+        ):
+            return Result(status="invalid_input", message="请先确认区域、日期、起止时刻和具体座号，再提交预约。")
+        active = await live.relay(browser.state_dir(), request, Result)
+        if active is not None:
+            return active
+        with browser.profile_lock() as root:
+            if request.seat is None and (token := load_token(root)):
+                async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                    try:
+                        return await lookup(client, token, request)
+                    except SourceError as error:
+                        if error.status != "login_required":
+                            raise
+                        (root / SESSION_FILE).unlink(missing_ok=True)
+            async with browser.browser(root) as context:
+                return await read_in_browser(context, root, request)
+    except SourceError as error:
+        return Result(status=error.status, message=str(error))
+    except (browser.BrowserError, httpx.HTTPError, OSError, TimeoutError, ValueError):
+        if request.seat is not None:
+            return Result(status="booking_unknown", message="无法确认处理结果。请先检查学校预约记录。")
+        return Result(status="request_failed", message="图书馆预约系统连接失败或超时。")

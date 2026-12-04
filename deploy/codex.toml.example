@@ -1,0 +1,7 @@
+[mcp_servers.fudan_campus]
+command = "/absolute/path/to/fudan-course-mcp/deploy/stdio"
+args = ["--module", "academic"]
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+
+# Repeat --module to add campus or mail. Omit args for the full default catalog.
