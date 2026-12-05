@@ -32,6 +32,25 @@
 - **座位预约与邮件（需确认）**：*「帮我预约明天 09:00–12:00 文科馆 211 室的 045 号座位」* / *「查一下最近 3 天邮箱里和组会相关的邮件。」*
 - **食堂人流**：*「现在邯郸校区哪个食堂人最少？」*
 
+### 📱 实测效果（ChatGPT / Dot + OpenAI Secure MCP Tunnel）
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/demo-library-classroom.png" alt="图书馆空座与空教室查询" width="240" /><br />
+      <sub><b>图书馆空座 + 空教室</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/demo-canteen.png" alt="食堂实时人流查询" width="240" /><br />
+      <sub><b>食堂实时人流 + 上下文推荐</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/demo-elearning-ddl.png" alt="eLearning 作业 DDL 查询" width="240" /><br />
+      <sub><b>eLearning 作业 DDL 与状态</b></sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## ✨ 功能概览与工具清单
