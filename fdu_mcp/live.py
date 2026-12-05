@@ -92,6 +92,16 @@ class CanteenQuery(BaseModel):
     campus: Literal["邯郸", "枫林", "江湾", "张江"] | None = None
 
 
+class EcardQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["ecard"]
+    start_day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    page: StrictInt = Field(default=1, ge=1)
+    pages: StrictInt = Field(default=3, ge=1, le=10)
+
+
 class NoticeQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -100,7 +110,7 @@ class NoticeQuery(BaseModel):
 
 
 Request = (Query | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
-           | OverviewQuery | CanteenQuery | NoticeQuery)
+           | OverviewQuery | CanteenQuery | EcardQuery | NoticeQuery)
 REQUEST = TypeAdapter(Request)
 
 
@@ -147,6 +157,8 @@ async def relay(root: Path, request: Request, result_model=p.Result):
         writer.write(request.model_dump_json().encode() + b"\n")
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=82)
+        if not line:
+            return None
         return result_model.model_validate_json(line)
     finally:
         writer.close()

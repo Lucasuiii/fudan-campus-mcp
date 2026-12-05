@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
-from . import academic, canteen, classrooms, credentials, elearning, notices, student_mail
+from . import academic, canteen, classrooms, credentials, ecard, elearning, notices, student_mail
 from . import library
 from . import live, overview
 from . import parsers as p
@@ -31,6 +31,7 @@ LibraryLimit = Annotated[StrictInt, Field(ge=1, le=100)]
 CanvasCourse = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,17}$")]
 MailUID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]
 MailDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description="北京时间的收件日期，格式 YYYY-MM-DD。")]
+EcardDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description="北京时间日期 YYYY-MM-DD，含当天。")]
 CatalogPage = Annotated[StrictInt, Field(ge=1, le=1000)]
 CatalogSize = Annotated[StrictInt, Field(ge=1, le=50)]
 
@@ -70,6 +71,17 @@ async def fudan_student_mail_send(
 async def fudan_canteen_crowd(campus: Literal["邯郸", "枫林", "江湾", "张江"] | None = None) -> canteen.Result:
     """查学校公布的食堂实时人数、容量与占用比例。未公布人数时报告数据不可用。"""
     return await canteen.query(live.CanteenQuery(source="canteen", campus=campus))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_ecard_transactions(
+    start_day: EcardDay | None = None,
+    end_day: EcardDay | None = None,
+    page: Annotated[StrictInt, Field(ge=1, description="学校流水页码，从 1 开始。")] = 1,
+    pages: Annotated[StrictInt, Field(ge=1, le=10, description="从 page 起连续读取的页数上限。")] = 3,
+) -> ecard.Result:
+    """只读查本人复旦校园一卡通消费、充值和退款流水。默认最近 30 个自然日。若有更多记录，用 next_page 继续。金额为人民币元，收支方向另列。"""
+    return await ecard.query(live.EcardQuery(source="ecard", start_day=start_day, end_day=end_day, page=page, pages=pages))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -260,6 +272,7 @@ TOOL_MODULES = {
         fudan_canteen_crowd,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
+    "ecard": (fudan_ecard_transactions,),
 }
 
 
@@ -269,6 +282,10 @@ def configure_tools(args):
     else:
         modules = args.module or TOOL_MODULES
         allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
+        if args.ecard:
+            allowed.add(fudan_ecard_transactions)
+        elif "ecard" not in args.module:
+            allowed.discard(fudan_ecard_transactions)
         if not args.student_mail and ("mail" not in args.module or args.student_mail_send):
             allowed.difference_update((fudan_student_inbox, fudan_student_mail_read))
         if args.read_only or not (args.student_mail or args.student_mail_send):
@@ -294,7 +311,7 @@ async def pin(context, routes):
     return False
 
 
-async def login(webvpn: bool, library_login: bool = False, canteen_login: bool = False):
+async def login(webvpn: bool, library_login: bool = False, canteen_login: bool = False, ecard_login: bool = False):
     with b.profile_lock() as root:
         routes = b.read_routes(root)
         async with b.browser(root, manual=True) as context:
@@ -304,6 +321,8 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                 entry = library.HOME
             elif canteen_login:
                 entry = canteen.URL
+            elif ecard_login:
+                entry = ecard.INDEX
             try:
                 await b.navigate(page, entry, inspect_auth=False)
             except b.BrowserError:
@@ -328,11 +347,15 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     return await overview.read(context, root, request)
                 if isinstance(request, live.CanteenQuery):
                     return await canteen.read(context, root, request)
+                if isinstance(request, live.EcardQuery):
+                    return await ecard.read(context, root, request)
                 return await read_from_browser(context, root, request)
 
             async with live.serve(root, read) as login_lock:
                 if canteen_login:
                     print("请在专用浏览器完成食堂的 UIS 登录。看到「食堂情况」后输入 canteen 验证。输入 done 关闭浏览器。", flush=True)
+                elif ecard_login:
+                    print("请在专用浏览器完成校园一卡通的 UIS 登录。看到「消费查询」后即可在 MCP 查询。输入 done 关闭浏览器。", flush=True)
                 else:
                     print("请在专用浏览器手动登录。看到图书馆首页后输入 library 保存会话。看到个人课表后输入 jwgl 保存入口。输入 done 关闭浏览器。", flush=True)
                 while True:
@@ -380,7 +403,8 @@ def main():
     os.environ.pop("DEBUG", None)
     os.environ.pop("PWDEBUG", None)
     parser = argparse.ArgumentParser(description="个人复旦课务 MCP")
-    parser.set_defaults(read_only=False, course_only=False, module=[], student_mail=False, student_mail_send=False)
+    parser.set_defaults(read_only=False, course_only=False, module=[], student_mail=False, student_mail_send=False,
+                        ecard=False)
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="启动 stdio MCP")
     serve.add_argument("--read-only", action="store_true", help="只注册查询工具")
@@ -390,11 +414,13 @@ def main():
                        help="只注册指定模块，可重复选择")
     serve.add_argument("--student-mail", action="store_true", help="在专用连接启用学生云邮箱工具")
     serve.add_argument("--student-mail-send", action="store_true", help="仅启用学生云邮箱发信工具")
+    serve.add_argument("--ecard", action="store_true", help="在专用连接增开校园卡只读流水工具")
     login_parser = commands.add_parser("login", help="打开专用浏览器手动登录")
     login_entry = login_parser.add_mutually_exclusive_group()
     login_entry.add_argument("--webvpn", action="store_true", help="在浏览器打开学校 WebVPN")
     login_entry.add_argument("--library", action="store_true", help="在浏览器打开图书馆空间预约系统")
     login_entry.add_argument("--canteen", action="store_true", help="在浏览器打开复旦食堂情况")
+    login_entry.add_argument("--ecard", action="store_true", help="在浏览器打开校园一卡通消费查询")
     clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
     clear.add_argument("--yes", action="store_true", required=True)
     store = commands.add_parser("store-login", help="将复旦登录资料保存到 Mac 钥匙串")
@@ -403,7 +429,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "login":
-            asyncio.run(login(args.webvpn, args.library, args.canteen))
+            asyncio.run(login(args.webvpn, args.library, args.canteen, args.ecard))
         elif args.command == "clear-session":
             with b.profile_lock() as root:
                 b.clear_browser(root)
