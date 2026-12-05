@@ -4,10 +4,10 @@
 
 **为复旦大学学生打造的个人自托管校园服务 MCP Server**
 
-通过标准 `stdio` 协议，让你的 AI Agent 一句话查询课表、作业 DDL、教学大纲、空教室、图书馆座位、食堂人流与学生云邮箱。
+支持 **ChatGPT / Dot（OpenAI Secure MCP Tunnel）**，以及 **Claude Code、Claude Desktop、Codex、Cursor、VS Code** 等主流 MCP 客户端，一句话查询课表、作业 DDL、教学大纲、空教室、图书馆座位、食堂人流与学生云邮箱。
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![MCP stdio](https://img.shields.io/badge/MCP-stdio-10A37F)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20Tunnel-10A37F)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-555555)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -23,7 +23,7 @@
 
 ## 💬 你可以这样问你的 Agent
 
-接入后，直接在支持 MCP 的客户端中用自然语言提问即可：
+接入后，无论是在 **ChatGPT / Dot** 中通过 `@Fudan-campus` 随时随地调用（部署在常驻服务器时电脑关机也可用），还是在 **Claude / Codex / Cursor** 等本地客户端里，都可以直接用自然语言提问：
 
 - **日程与 DDL**：*「帮我看看这周还有哪些课、待交作业和考试，按北京时间排一下。」*
 - **eLearning 课件与动态**：*「查一下这学期数值线性代数最近一周的课程公告、新课件和作业要求。」*
@@ -167,76 +167,9 @@ uv run --no-sync python -m fdu_mcp login
 
 ## 🔌 接入各大 AI Agent / MCP 客户端
 
-请将下方配置中的 `/绝对路径/to/fudan-campus-mcp` 替换为你本机的实际仓库路径（可在项目目录执行 `pwd` 查看）。由于涉及浏览器及学校站点跳转，建议将工具调用超时设为 **90 秒及以上**。
+支持通过 **OpenAI Secure MCP Tunnel** 接入 ChatGPT / Dot，或通过标准 `stdio` 接入各类本地与远端 Agent 客户端。本地配置请将 `/绝对路径/to/fudan-campus-mcp` 替换为实际仓库路径，并建议将工具调用超时设为 **90 秒及以上**。
 
-### 1. Claude Code（CLI）
-
-直接使用命令行注册（推荐先从只读 `academic` 模块或完整只读入口开始）：
-
-```sh
-# 只读模式（教务 + 校园空间，19 个工具）
-claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio
-
-# 若只需教务与 eLearning（16 个工具）
-claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic
-
-# 全功能读写模式（含图书馆预约与邮箱，需提前完成对应配置）
-claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/.venv/bin/python -m fdu_mcp serve --student-mail
-```
-
-或者在项目根目录创建 `.mcp.json`（与团队或跨工具共享时注意不要提交个人路径）：
-
-```json
-{
-  "mcpServers": {
-    "fudan-campus": {
-      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
-      "args": ["--module", "academic", "--module", "campus"]
-    }
-  }
-}
-```
-
----
-
-### 2. Claude Desktop
-
-打开 Claude Desktop 配置文件：
-- **macOS**：`~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Linux**：`~/.config/Claude/claude_desktop_config.json`
-
-添加如下配置并重启 Claude Desktop：
-
-```json
-{
-  "mcpServers": {
-    "fudan-campus": {
-      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
-      "args": ["--module", "academic", "--module", "campus"]
-    }
-  }
-}
-```
-
----
-
-### 3. OpenAI Codex（CLI / Desktop App）
-
-编辑 `~/.codex/config.toml`（仓库内同时提供模板 [deploy/codex.toml.example](deploy/codex.toml.example)）：
-
-```toml
-[mcp_servers.fudan_campus]
-command = "/绝对路径/to/fudan-campus-mcp/deploy/stdio"
-args = ["--module", "academic"]
-startup_timeout_sec = 20
-tool_timeout_sec = 90
-```
-
-> 若需开放全部默认只读工具（教务 + 校园空间），删除 `args` 一行即可；若需开放图书馆预约或邮件工具，参考上文[权限对照表](#第-4-步选择启动方式与权限模式)修改 `command` 与 `args`。
-
----
-
-### 4. ChatGPT / Dot（通过 OpenAI Secure MCP Tunnel）
+### 1. ChatGPT / Dot（通过 OpenAI Secure MCP Tunnel）
 
 如果你希望在 **ChatGPT（网页端 / 移动端）** 或 **Dot** 中随时调用，可通过 **OpenAI Secure MCP Tunnel** 打通整条链路：
 
@@ -268,6 +201,73 @@ ChatGPT / Dot  ──▶  OpenAI Secure MCP Tunnel  ──▶  自托管主机�
 2. 如果查询课表时返回「需要重新登录」，回到运行 MCP 的主机，通过专用浏览器重新完成一次复旦 UIS 登录恢复会话即可。
 
 > 参考文档：[OpenAI Custom MCP Server 接入说明](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [Secure MCP Tunnel 文档](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [ChatGPT 移动端接入说明](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+
+---
+
+### 2. Claude Code（CLI）
+
+直接使用命令行注册（推荐先从只读 `academic` 模块或完整只读入口开始）：
+
+```sh
+# 只读模式（教务 + 校园空间，19 个工具）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio
+
+# 若只需教务与 eLearning（16 个工具）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic
+
+# 全功能读写模式（含图书馆预约与邮箱，需提前完成对应配置）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/.venv/bin/python -m fdu_mcp serve --student-mail
+```
+
+或者在项目根目录创建 `.mcp.json`（与团队或跨工具共享时注意不要提交个人路径）：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 3. Claude Desktop
+
+打开 Claude Desktop 配置文件：
+- **macOS**：`~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Linux**：`~/.config/Claude/claude_desktop_config.json`
+
+添加如下配置并重启 Claude Desktop：
+
+```json
+{
+  "mcpServers": {
+    "fudan-campus": {
+      "command": "/绝对路径/to/fudan-campus-mcp/deploy/stdio",
+      "args": ["--module", "academic", "--module", "campus"]
+    }
+  }
+}
+```
+
+---
+
+### 4. OpenAI Codex（CLI / Desktop App）
+
+编辑 `~/.codex/config.toml`（仓库内同时提供模板 [deploy/codex.toml.example](deploy/codex.toml.example)）：
+
+```toml
+[mcp_servers.fudan_campus]
+command = "/绝对路径/to/fudan-campus-mcp/deploy/stdio"
+args = ["--module", "academic"]
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+```
+
+> 若需开放全部默认只读工具（教务 + 校园空间），删除 `args` 一行即可；若需开放图书馆预约或邮件工具，参考上文[权限对照表](#第-4-步选择启动方式与权限模式)修改 `command` 与 `args`。
 
 ---
 
