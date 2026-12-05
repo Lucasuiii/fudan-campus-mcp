@@ -8,9 +8,9 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import academic, browser, credentials, live, parsers as p
+from . import academic, browser, canteen_uis, credentials, live, parsers as p
 
-URL = "https://my.fudan.edu.cn/simple_list/stqk"
+URL = canteen_uis.CANTEEN_URL
 ATTEMPT = "canteen-login.pending"
 CAMPUSES = ("邯郸", "枫林", "江湾", "张江")
 ARRAY = re.compile(r"""\[(?:[^\[\]'"]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\]""", re.S)
@@ -32,6 +32,13 @@ class Result(BaseModel):
     fetched_at: datetime | None = None
     available: bool | None = None
     items: list[Canteen] | None = None
+
+
+def login_required():
+    return p.SourceError(
+        "login_required",
+        "需要重新登录复旦食堂。请在运行 MCP 的专用浏览器打开「食堂情况」，完成 UIS 登录和学校要求的增强认证。",
+    )
 
 
 def count(value):
@@ -76,14 +83,31 @@ def present(html, campus):
                   available=available, fetched_at=datetime.now(p.TZ))
 
 
+async def save_from_browser(context, root):
+    for page in reversed(context.pages):
+        if urlsplit(page.url)._replace(query="", fragment="").geturl() != URL:
+            continue
+        html = await page.content()
+        if urlsplit(page.url)._replace(query="", fragment="").geturl() != URL:
+            continue
+        result = present(html, None)
+        credentials.reset_attempt(root, attempt_file=ATTEMPT)
+        return result
+    raise login_required()
+
+
 async def read(context, root, operation):
     page = None
     try:
         try:
-            return present(await browser.get_body(context, URL, URL), operation.campus)
+            result = present(await browser.get_body(context, URL, URL), operation.campus)
         except p.SourceError as error:
             if error.status not in {"login_required", "structure_changed"}:
                 raise
+        else:
+            credentials.reset_attempt(root, attempt_file=ATTEMPT)
+            return result
+        enrollment = await asyncio.to_thread(canteen_uis.enrolled_credentials, root)
         page = await context.new_page()
         await page.goto(URL, wait_until="commit", timeout=14000)
         submitted = False
@@ -93,10 +117,17 @@ async def read(context, root, operation):
             with suppress(browser.BrowserError):
                 if credentials.uis_sign_in(page.url) and not submitted:
                     if await page.locator(credentials.VERIFY_SELECTOR).count():
-                        raise browser.login_required()
-                    if (root / ATTEMPT).exists() and await page.locator(credentials.ACCOUNT_SELECTOR).count():
-                        raise browser.login_required()
-                    submitted = await credentials.submit_password(page, root, keyboard=True, attempt_file=ATTEMPT)
+                        raise login_required()
+                    if await page.locator(credentials.ACCOUNT_SELECTOR).count():
+                        if (root / ATTEMPT).exists():
+                            raise login_required()
+                        if enrollment and canteen_uis.login_context(page.url):
+                            await canteen_uis.authenticate(page, root, ATTEMPT, enrollment)
+                            submitted = True
+                            until = max(until, loop.time() + 8)
+                        else:
+                            submitted = await credentials.submit_password(page, root, keyboard=True,
+                                                                         attempt_file=ATTEMPT)
                 if urlsplit(page.url).netloc == "my.fudan.edu.cn":
                     with suppress(p.SourceError):
                         result = present(await page.content(), operation.campus)
@@ -104,7 +135,7 @@ async def read(context, root, operation):
                         return result
             await asyncio.sleep(0.35)
         if browser.auth_url(page.url):
-            raise browser.login_required()
+            raise login_required()
         raise p.changed("食堂页面未返回可识别的数据。")
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))

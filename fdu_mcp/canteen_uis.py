@@ -1,0 +1,167 @@
+"""Complete the official UIS flow for the canteen when a TOTP seed is enrolled."""
+
+import asyncio
+import base64
+import hmac
+import html
+import json
+import re
+import time
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+from . import credentials, parsers
+
+UIS = "https://id.fudan.edu.cn"
+CANTEEN_ORIGIN = "https://my.fudan.edu.cn"
+CANTEEN_URL = CANTEEN_ORIGIN + "/simple_list/stqk"
+OTP_HELPER = credentials.RN_HELPER.with_name("read-rn-otp-credential")
+AUTH_EXECUTE = UIS + "/idp/authn/authExecute"
+OTP_WINDOW = "canteen-otp-window.pending"
+CALLBACK = re.compile(r'''https://my\.fudan\.edu\.cn/simple_list/stqk\?[^\s"'<>]+''')
+HUMAN_CHECK_FIELDS = ("verifyCodeRequired", "needVerifyCode", "showVerifyCode", "captchaRequired")
+
+
+def login_required(message="请在专用浏览器完成复旦食堂的 UIS 登录及增强认证。"):
+    return parsers.SourceError("login_required", message)
+
+
+def login_context(url):
+    parts = urlsplit(url)
+    route, _, fragment_query = parts.fragment.partition("?")
+    if not credentials.uis_sign_in(url) or parts.path not in ("/ac", "/ac/") or route != "/index":
+        return None
+    fields = parse_qs("&".join((parts.query, fragment_query)))
+    contexts = fields.get("lck", [])
+    if fields.get("entityId") != [CANTEEN_ORIGIN] or len(contexts) != 1 or len(contexts[0]) > 4096:
+        return None
+    return {"lck": contexts[0], "entityId": CANTEEN_ORIGIN}
+
+
+def enrolled_credentials(root):
+    raw = credentials.read_rn_credential(OTP_HELPER)
+    if raw is None:
+        return None
+    try:
+        otp = json.loads(raw)
+        account = credentials.Credential(**json.loads(credentials.read_credential(root) or b"null"))
+        seed = otp["secret"]
+        if account.username != otp["username"] or not isinstance(seed, str):
+            return None
+        key = base64.b32decode(seed + "=" * (-len(seed) % 8))
+        return (account, key) if key else None
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def totp(key, window):
+    digest = hmac.digest(key, window.to_bytes(8, "big"), "sha1")
+    offset = digest[-1] & 15
+    number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
+
+
+async def next_code(root, key):
+    now = time.time()
+    if 30 - now % 30 < 3:
+        await asyncio.sleep(30 - now % 30 + 0.2)
+    window = int(time.time() // 30)
+    (root / OTP_WINDOW).write_text(str(window), encoding="ascii")
+    return totp(key, window)
+
+
+async def response_json(response):
+    if not response.ok:
+        raise parsers.SourceError("request_failed", f"复旦 UIS 返回 HTTP {response.status}。")
+    try:
+        data = await response.json()
+    except ValueError:
+        raise parsers.changed("无法读取食堂的 UIS 认证响应。") from None
+    if not isinstance(data, dict):
+        raise parsers.changed("无法识别食堂的 UIS 认证响应。")
+    return data
+
+
+def requires_human(data):
+    return any(data.get(field) in (True, 1, "1", "true") for field in HUMAN_CHECK_FIELDS)
+
+
+def callback_url(document):
+    for candidate in CALLBACK.findall(html.unescape(document)):
+        parts = urlsplit(candidate)
+        if (urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")) == CANTEEN_URL
+                and len(parse_qs(parts.query).get("ticket", [])) == 1):
+            return candidate
+    raise parsers.changed("复旦 UIS 没有返回食堂的官方回跳地址。")
+
+
+async def authenticate(page, root, attempt_file, enrollment):
+    info = login_context(page.url)
+    if info is None:
+        raise login_required()
+    client = page.context.request
+    account, key = enrollment
+    headers = {"Origin": UIS, "Referer": UIS + "/ac/"}
+    methods = await response_json(await client.post(UIS + "/idp/authn/queryAuthMethods", data=info,
+                                                  headers=headers, timeout=8000, max_redirects=0))
+    entries = methods.get("data")
+    if not isinstance(entries, list) or requires_human(methods):
+        raise login_required()
+    chain = next((entry for entry in entries
+                  if isinstance(entry, dict) and entry.get("moduleCode") == "userAndPwd"), None)
+    if not chain or not chain.get("authChainCode") or requires_human(chain):
+        raise login_required()
+    public_key = await response_json(await client.get(UIS + "/idp/authn/getJsPublicKey",
+                                                      headers=headers, timeout=8000, max_redirects=0))
+    try:
+        public_key = load_der_public_key(base64.b64decode(public_key["data"], validate=True))
+        if not isinstance(public_key, rsa.RSAPublicKey):
+            raise ValueError
+        password = base64.b64encode(public_key.encrypt(account.password.encode(), padding.PKCS1v15())).decode()
+    except (KeyError, TypeError, ValueError):
+        raise parsers.changed("无法识别复旦 UIS 公钥。") from None
+    marker = root / attempt_file
+    if login_context(page.url) != info or await page.locator(credentials.VERIFY_SELECTOR).count():
+        raise login_required()
+    window_file = root / OTP_WINDOW
+    if window_file.exists() and window_file.read_text(encoding="ascii") == str(int(time.time() // 30)):
+        raise parsers.SourceError("request_failed", "本轮 UIS 动态口令已提交，请等待下个口令周期再试。")
+    try:
+        marker.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        raise login_required() from None
+    request_type = methods.get("requestType") or chain.get("requestType") or "chain_type"
+
+    async def execute(payload):
+        response = await response_json(await client.post(AUTH_EXECUTE,
+            data={**info, "requestType": request_type, **payload}, headers=headers, timeout=8000, max_redirects=0))
+        if str(response.get("code")) != "200" or requires_human(response):
+            raise login_required()
+        return response
+
+    first = await execute({"authModuleCode": "userAndPwd", "authChainCode": chain["authChainCode"],
+                           "authPara": {"loginName": account.username, "password": password, "verifyCode": ""}})
+    if first.get("second"):
+        modules = first.get("moduleCodes")
+        if (not isinstance(modules, list) or "userAndOtp" not in modules
+                or not first.get("authChainCode") or not first.get("requestNumber")
+                or first.get("userName") not in (None, "", account.username)):
+            raise login_required()
+        code = await next_code(root, key)
+        first = await execute({"authModuleCode": "userAndOtp", "authChainCode": first["authChainCode"],
+                               "requestNumber": first["requestNumber"],
+                               "authPara": {"loginName": account.username, "otpCode": code}})
+    token = first.get("loginToken")
+    if first.get("second") or not isinstance(token, str) or not token:
+        raise login_required()
+    redirect = await client.post(UIS + "/idp/authCenter/authnEngine", form={"loginToken": token},
+                                 headers=headers, timeout=8000, max_redirects=0)
+    if redirect.status in (302, 303):
+        target = redirect.headers.get("location", "")
+    elif redirect.ok:
+        target = await redirect.text()
+    else:
+        raise parsers.SourceError("request_failed", "复旦 UIS 的食堂回跳失败。")
+    await page.goto(callback_url(target), wait_until="commit", timeout=14000)

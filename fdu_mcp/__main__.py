@@ -294,7 +294,7 @@ async def pin(context, routes):
     return False
 
 
-async def login(webvpn: bool, library_login: bool = False):
+async def login(webvpn: bool, library_login: bool = False, canteen_login: bool = False):
     with b.profile_lock() as root:
         routes = b.read_routes(root)
         async with b.browser(root, manual=True) as context:
@@ -302,6 +302,8 @@ async def login(webvpn: bool, library_login: bool = False):
             entry = b.WEBVPN if webvpn else b.configured_jwgl(routes) + b.TIMETABLE_PATH
             if library_login:
                 entry = library.HOME
+            elif canteen_login:
+                entry = canteen.URL
             try:
                 await b.navigate(page, entry, inspect_auth=False)
             except b.BrowserError:
@@ -329,14 +331,27 @@ async def login(webvpn: bool, library_login: bool = False):
                 return await read_from_browser(context, root, request)
 
             async with live.serve(root, read) as login_lock:
-                print("请在专用浏览器手动登录。看到图书馆首页后输入 library 保存会话。看到个人课表后输入 jwgl 保存入口。输入 done 关闭浏览器。", flush=True)
+                if canteen_login:
+                    print("请在专用浏览器完成食堂的 UIS 登录。看到「食堂情况」后输入 canteen 验证。输入 done 关闭浏览器。", flush=True)
+                else:
+                    print("请在专用浏览器手动登录。看到图书馆首页后输入 library 保存会话。看到个人课表后输入 jwgl 保存入口。输入 done 关闭浏览器。", flush=True)
                 while True:
                     try:
-                        command = (await asyncio.to_thread(input, "jwgl / library / done > ")).strip()
+                        command = (await asyncio.to_thread(input, "jwgl / library / canteen / done > ")).strip()
                     except EOFError:
                         return
                     if command == "done":
                         return
+                    if command == "canteen":
+                        try:
+                            async with login_lock:
+                                await canteen.save_from_browser(context, root)
+                            print("已验证食堂会话，可以开始查询。", flush=True)
+                        except p.SourceError as error:
+                            print(str(error), flush=True)
+                        except (b.BrowserError, OSError):
+                            print("暂时无法验证食堂会话，请保留当前浏览器并稍后重试。", flush=True)
+                        continue
                     if command == "library":
                         try:
                             async with login_lock:
@@ -379,6 +394,7 @@ def main():
     login_entry = login_parser.add_mutually_exclusive_group()
     login_entry.add_argument("--webvpn", action="store_true", help="在浏览器打开学校 WebVPN")
     login_entry.add_argument("--library", action="store_true", help="在浏览器打开图书馆空间预约系统")
+    login_entry.add_argument("--canteen", action="store_true", help="在浏览器打开复旦食堂情况")
     clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
     clear.add_argument("--yes", action="store_true", required=True)
     store = commands.add_parser("store-login", help="将复旦登录资料保存到 Mac 钥匙串")
@@ -387,7 +403,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "login":
-            asyncio.run(login(args.webvpn, args.library))
+            asyncio.run(login(args.webvpn, args.library, args.canteen))
         elif args.command == "clear-session":
             with b.profile_lock() as root:
                 b.clear_browser(root)

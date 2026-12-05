@@ -1,0 +1,70 @@
+import base64
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from urllib.parse import urlencode
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from fdu_mcp import canteen_uis as uis
+from fdu_mcp.credentials import Credential
+from fdu_mcp.parsers import SourceError
+
+
+def reply(data=None, *, document="", status=200):
+    return SimpleNamespace(ok=status == 200, status=status, headers={},
+                           json=AsyncMock(return_value=data), text=AsyncMock(return_value=document))
+
+
+class CanteenUisTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        public = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        key = base64.b64encode(public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).decode()
+        methods = reply({"data": [{"moduleCode": "userAndPwd", "authChainCode": "fake-chain"}]})
+        self.password_reply = {"code": 200, "second": True, "authChainCode": "fake-second",
+                               "requestNumber": "fake-request", "userName": "fictional"}
+        self.methods = methods
+        self.client = SimpleNamespace(post=AsyncMock(), get=AsyncMock(return_value=reply({"data": key})))
+        url = f"{uis.UIS}/ac/#/index?" + urlencode({"entityId": uis.CANTEEN_ORIGIN, "lck": "fake-context"})
+        self.page = SimpleNamespace(url=url, context=SimpleNamespace(request=self.client), goto=AsyncMock(),
+                                    locator=lambda _selector: SimpleNamespace(count=AsyncMock(return_value=0)))
+        self.enrollment = (Credential("fictional", "example-password"), b"12345678901234567890")
+
+    def test_totp_and_callback_scope(self):
+        self.assertEqual(uis.totp(b"12345678901234567890", 1), "287082")
+        self.assertIsNone(uis.login_context(self.page.url.replace("my.fudan.edu.cn", "example.invalid")))
+        with self.assertRaises(SourceError):
+            uis.callback_url(f"{uis.CANTEEN_ORIGIN}/other?ticket=fake-ticket")
+
+    async def test_submits_one_totp_and_follows_only_official_canteen_callback(self):
+        challenge = reply({**self.password_reply, "moduleCodes": ["userAndSms", "userAndOtp"]})
+        callback = uis.CANTEEN_URL + "?ticket=fake-ticket"
+        self.client.post.side_effect = [self.methods, challenge, reply({"code": 200, "loginToken": "fake-token"}),
+                                        reply(document=f'<script>location.href="{callback}";</script>')]
+        with patch.object(uis, "next_code", AsyncMock(return_value="123456")):
+            await uis.authenticate(self.page, self.root, "login.pending", self.enrollment)
+        otp = self.client.post.await_args_list[2].kwargs["data"]
+        self.assertEqual(otp["authModuleCode"], "userAndOtp")
+        self.assertEqual(otp["authPara"], {"loginName": "fictional", "otpCode": "123456"})
+        self.page.goto.assert_awaited_once_with(callback, wait_until="commit", timeout=14000)
+
+    async def test_sms_and_verification_checks_make_no_otp_request(self):
+        for fields in ({"moduleCodes": ["userAndSms"]}, {"moduleCodes": ["userAndOtp"], "captchaRequired": True}):
+            with self.subTest(fields=fields):
+                self.client.post.reset_mock()
+                self.client.post.side_effect = [self.methods, reply({**self.password_reply, **fields})]
+                marker = self.root / "login.pending"
+                marker.unlink(missing_ok=True)
+                with patch.object(uis, "next_code", AsyncMock()) as next_code:
+                    with self.assertRaises(SourceError) as error:
+                        await uis.authenticate(self.page, self.root, marker.name, self.enrollment)
+                self.assertEqual(error.exception.status, "login_required")
+                self.assertEqual(self.client.post.await_count, 2)
+                next_code.assert_not_awaited()
+                self.assertTrue(marker.exists())

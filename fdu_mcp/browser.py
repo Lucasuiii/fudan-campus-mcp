@@ -86,6 +86,7 @@ def clear_browser(root: Path) -> None:
     (root / "library-session.token").unlink(missing_ok=True)
     (root / "library-login.pending").unlink(missing_ok=True)
     (root / "canteen-login.pending").unlink(missing_ok=True)
+    (root / "canteen-otp-window.pending").unlink(missing_ok=True)
     (root / "notices-login.pending").unlink(missing_ok=True)
     (root / "elearning-session.json").unlink(missing_ok=True)
     (root / "elearning-login.pending").unlink(missing_ok=True)

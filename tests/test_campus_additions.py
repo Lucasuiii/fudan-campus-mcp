@@ -1,4 +1,8 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 from fdu_mcp import academic, canteen, student_mail
 
@@ -26,3 +30,24 @@ a=['虚构三'];b=[7];c=[10];a=['虚构四'];b=[8];c=[10];
         raw = b"Subject: Sample\r\nFrom: fictional@example.invalid\r\n\r\nBody"
         self.assertIsNone(student_mail.parse_message("5", raw, False).text)
         self.assertEqual(student_mail.parse_message("5", raw, True).text, "Body")
+
+
+class CanteenLoginTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_verified_canteen_page_clears_failed_login(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / canteen.ATTEMPT
+            marker.touch()
+            html = AsyncMock(return_value="<p>仅在用餐时段开放</p>")
+            page = SimpleNamespace(url="https://my.fudan.edu.cn.example/simple_list/stqk", content=html)
+            context = SimpleNamespace(pages=[page])
+            with self.assertRaises(canteen.p.SourceError) as error:
+                await canteen.save_from_browser(context, root)
+            self.assertEqual(error.exception.status, "login_required")
+            self.assertTrue(marker.exists())
+            html.assert_not_awaited()
+
+            page.url = canteen.URL
+            result = await canteen.save_from_browser(context, root)
+            self.assertEqual(result.status, "empty")
+            self.assertFalse(marker.exists())
