@@ -4,7 +4,7 @@
 
 **为复旦大学学生打造的个人自托管校园服务 MCP Server**
 
-支持 **ChatGPT / Dot（OpenAI Secure MCP Tunnel）**，以及 **Claude Code、Claude Desktop、Codex、Cursor、VS Code** 等主流 MCP 客户端，一句话查询课表、作业 DDL、教学大纲、空教室、图书馆座位、食堂人流与学生云邮箱。
+支持 **ChatGPT / Dot（OpenAI Secure MCP Tunnel）**，以及 **Claude Code、Claude Desktop、Codex、Cursor、VS Code** 等主流 MCP 客户端，一句话查询课表、作业 DDL、教学大纲、空教室、图书馆座位、食堂人流、校园卡消费流水与学生云邮箱。
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20Tunnel-10A37F)](https://modelcontextprotocol.io/)
@@ -30,7 +30,7 @@
 - **教务开课与通知**：*「搜一下教务处最近的选课通知，顺便查一下数学分析这门课的大纲和考核方式。」*
 - **自习室与图书馆**：*「今天下午 14:00 到 17:00 邯郸三教有哪些空教室？文科馆现在还有哪些区域有空座？」*
 - **座位预约与邮件（需确认）**：*「帮我预约明天 09:00–12:00 文科馆 211 室的 045 号座位」* / *「查一下最近 3 天邮箱里和组会相关的邮件。」*
-- **食堂人流**：*「现在邯郸校区哪个食堂人最少？」*
+- **食堂与饭卡**：*「现在邯郸校区哪个食堂人最少？」* / *「查一下我最近两周校园卡的消费和充值流水。」*
 
 ### 📱 实测效果（ChatGPT / Dot + OpenAI Secure MCP Tunnel）
 
@@ -55,16 +55,17 @@
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **23 项工具**，划分为 `academic`、`campus`、`mail` 三个模块，支持按需加载和只读隔离。
+服务端共提供 **24 项工具**，划分为 `academic`、`campus`、`ecard`、`mail` 四个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`academic`** | 16 | 日程与待办汇总、周课表、个人考试与公开排考、教务通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务公开通知列表无需登录） | 全部只读 |
 | **`campus`** | 4 | 在线课表空教室、图书馆空座查询、图书馆座位预约、食堂实时人数与容量 | 空教室需校园网或 WebVPN；图书馆需 UIS 会话 | 3 只读 + 1 写入（预约需二次确认） |
+| **`ecard`** | 1 | 复旦校园一卡通消费、充值与退款流水查询（默认近 30 天，支持日期筛选与分页） | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 只读 |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
 
 <details>
-<summary><strong>点击展开全部 23 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 24 项工具明细（含参数与数据源说明）</strong></summary>
 
 ### 1. 教务与日程（`academic` 模块 · 10 项）
 
@@ -101,7 +102,13 @@
 | `fudan_library_book_seat` | `day`, `area_id`, `start_time`, `end_time`, `seat`, `confirm` | **写入** | 提交图书馆普通座位预约；必须传 `confirm=true` 才真实提交 |
 | `fudan_canteen_crowd` | `campus`（`邯郸`/`枫林`/`江湾`/`张江`） | 只读 | 复旦「食堂情况」实时就餐人数、容量与占用比例 |
 
-### 4. 学生云邮箱（`mail` 模块 · 3 项）
+### 4. 校园一卡通（`ecard` 模块 · 1 项）
+
+| 工具名 | 核心参数 | 属性 | 数据源与说明 |
+| :--- | :--- | :---: | :--- |
+| `fudan_ecard_transactions` | `start_day`, `end_day`, `page`（默认 1）, `pages`（默认 3，上限 10） | 只读 | 复旦校园一卡通「消费查询」，返回北京时间、交易类型、商户、人民币金额与收支方向；默认查近 30 个自然日，支持 `next_page` 续查（详见 [deploy/ecard.md](deploy/ecard.md)） |
+
+### 5. 学生云邮箱（`mail` 模块 · 3 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
@@ -161,7 +168,8 @@ uv run --no-sync python -m fdu_mcp login
 1. **教务 & eLearning**：在浏览器完成复旦 UIS 登录，待页面显示**本科个人课表**后，回到原终端输入 `jwgl` 并回车（看到 `已确认入口` 即成功）。
 2. **校外使用 WebVPN 访问内网空教室**（可选）：改用 `login --webvpn` 启动登录，**保持专用浏览器窗口不要关闭**，通过 MCP 成功查询一次空教室以保存网关会话。
 3. **图书馆座位查询 / 预约**（可选）：改用 `login --library` 启动，在浏览器进入图书馆空间预约首页后，回到终端输入 `library` 并回车保存会话。
-4. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
+4. **食堂与校园一卡通**（可选）：若需单独恢复食堂或饭卡会话，可分别使用 `login --canteen`（看到「食堂情况」后输入 `canteen`）或 `login --ecard`（看到一卡通「消费查询」页面即可直接查询）。
+5. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
 
 > **关于登录保持**：关闭浏览器后，只要学校会话仍有效即可直接查询；若遇到会话过期，且未配置自动重登或触发了验证码 / 二次验证，再次运行 `login` 即可。
 
@@ -175,9 +183,11 @@ uv run --no-sync python -m fdu_mcp login
 | :--- | :--- | :---: | :--- |
 | **只读 · 仅教务与 eLearning** | `./deploy/stdio --module academic` | 16 | **最推荐新手起步**，工具少、上下文占用低 |
 | **只读 · 教务 + 校园空间** | `./deploy/stdio --module academic --module campus`（或无参数 `./deploy/stdio`） | 19 | 需查空教室、图书馆空座与食堂人流 |
-| **只读 · 含邮箱查信/读信** | `./deploy/stdio --student-mail` | 21 | 已配置邮箱凭据，允许 Agent 检索并读取邮件 |
+| **只读 · 教务 + 校园 + 饭卡** | `./deploy/stdio --ecard` | 20 | 在默认只读入口上增开校园一卡通流水查询 |
+| **只读 · 仅校园一卡通** | `./deploy/stdio --module ecard` | 1 | 只查饭卡消费、充值与退款流水 |
+| **只读 · 含邮箱与饭卡** | `./deploy/stdio --student-mail --ecard` | 22 | 开放全部只读工具（不加 `--ecard` 时为 21 项） |
 | **读写 · 含图书馆预约** | `uv run --no-sync python -m fdu_mcp serve` | 20 | 需要 Agent 帮忙预约图书馆座位（仍需 `confirm=true`） |
-| **读写 · 全功能（含发信）** | `uv run --no-sync python -m fdu_mcp serve --student-mail` | 23 | 开放全部查询 + 图书馆预约 + 学生邮箱收发 |
+| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 24 | 开放全部查询 + 图书馆预约 + 邮箱收发 + 校园卡流水（不加 `--ecard` 时为 23 项） |
 | **极简 · 仅课表与考试** | `uv run --no-sync python -m fdu_mcp serve --course-only` | 2 | 只保留周课表与考试查询 |
 
 > **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆预约与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
@@ -471,7 +481,7 @@ sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
 | `delivery_unknown` / `booking_unknown` | 提交过程中连接中断，**请先到学校官方系统核对结果，避免重复提交** |
 
 **本地缓存策略**：
-- 个人课表、作业、公告、食堂与邮箱均为**实时读取**，不做陈旧数据兜底。
+- 个人课表、作业、公告、食堂、校园卡流水与邮箱均为**实时读取**，不做陈旧数据兜底。
 - 仅**空教室楼栋目录**与**教务处公开排考 PDF 解析文本**会在本地状态目录缓存 **6 小时**，以减少重复下载耗时；所有结果均附带真实 `fetched_at`。
 
 ---
