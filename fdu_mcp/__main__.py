@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
-from . import academic, canteen, classrooms, credentials, ecard, elearning, notices, student_mail
+from . import academic, canteen, classrooms, credentials, ecard, ecard_summary, elearning, notices, student_mail
 from . import library
 from . import live, overview
 from . import parsers as p
@@ -82,6 +82,19 @@ async def fudan_ecard_transactions(
 ) -> ecard.Result:
     """只读查本人复旦校园一卡通消费、充值和退款流水。默认最近 30 个自然日。若有更多记录，用 next_page 继续。金额为人民币元，收支方向另列。"""
     return await ecard.query(live.EcardQuery(source="ecard", start_day=start_day, end_day=end_day, page=page, pages=pages))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_ecard_summary(
+    start_day: EcardDay | None = None,
+    end_day: EcardDay | None = None,
+    group_by: Literal["month", "day"] = "month",
+    top_merchants: Annotated[StrictInt, Field(ge=1, le=20)] = 8,
+) -> ecard_summary.Result:
+    """统计本人校园卡支出、充值、退款、按月或按日金额及常消费商户。默认最近 90 天。查询总额和消费趋势优先用此工具，单笔流水另用 fudan_ecard_transactions。partial 表示仅汇总已读页。"""
+    return await ecard_summary.query(live.EcardSummaryQuery(
+        source="ecard_summary", start_day=start_day, end_day=end_day, group_by=group_by, top_merchants=top_merchants,
+    ))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -272,7 +285,7 @@ TOOL_MODULES = {
         fudan_canteen_crowd,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
-    "ecard": (fudan_ecard_transactions,),
+    "ecard": (fudan_ecard_transactions, fudan_ecard_summary),
 }
 
 
@@ -283,9 +296,9 @@ def configure_tools(args):
         modules = args.module or TOOL_MODULES
         allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
         if args.ecard:
-            allowed.add(fudan_ecard_transactions)
+            allowed.update(TOOL_MODULES["ecard"])
         elif "ecard" not in args.module:
-            allowed.discard(fudan_ecard_transactions)
+            allowed.difference_update(TOOL_MODULES["ecard"])
         if not args.student_mail and ("mail" not in args.module or args.student_mail_send):
             allowed.difference_update((fudan_student_inbox, fudan_student_mail_read))
         if args.read_only or not (args.student_mail or args.student_mail_send):
@@ -349,6 +362,8 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     return await canteen.read(context, root, request)
                 if isinstance(request, live.EcardQuery):
                     return await ecard.read(context, root, request)
+                if isinstance(request, live.EcardSummaryQuery):
+                    return await ecard_summary.read(context, root, request)
                 return await read_from_browser(context, root, request)
 
             async with live.serve(root, read) as login_lock:
@@ -414,7 +429,7 @@ def main():
                        help="只注册指定模块，可重复选择")
     serve.add_argument("--student-mail", action="store_true", help="在专用连接启用学生云邮箱工具")
     serve.add_argument("--student-mail-send", action="store_true", help="仅启用学生云邮箱发信工具")
-    serve.add_argument("--ecard", action="store_true", help="在专用连接增开校园卡只读流水工具")
+    serve.add_argument("--ecard", action="store_true", help="在专用连接增开校园卡流水及汇总工具")
     login_parser = commands.add_parser("login", help="打开专用浏览器手动登录")
     login_entry = login_parser.add_mutually_exclusive_group()
     login_entry.add_argument("--webvpn", action="store_true", help="在浏览器打开学校 WebVPN")

@@ -54,10 +54,10 @@ def login_required():
     return p.SourceError("login_required", "需要登录复旦校园一卡通。请在 MCP 专用浏览器打开校园卡消费查询并完成 UIS 登录。")
 
 
-def range_for(request, today):
+def range_for(request, today, *, default_days=30):
     try:
         end = date.fromisoformat(request.end_day) if request.end_day else today
-        start = date.fromisoformat(request.start_day) if request.start_day else end - timedelta(days=29)
+        start = date.fromisoformat(request.start_day) if request.start_day else end - timedelta(days=default_days - 1)
     except (OverflowError, ValueError):
         raise p.SourceError("invalid_input", "请提供有效日期，格式 YYYY-MM-DD。") from None
     if start > end or end > today:
@@ -216,15 +216,19 @@ async def read(context, root, request):
 
 
 async def query(request):
+    return await query_using(request, read, Result)
+
+
+async def query_using(request, reader, result_model, *, default_days=30):
     try:
-        range_for(request, datetime.now(p.TZ).date())
-        shared = await live.relay(browser.state_dir(), request, Result)
+        range_for(request, datetime.now(p.TZ).date(), default_days=default_days)
+        shared = await live.relay(browser.state_dir(), request, result_model)
         if shared is not None:
             return shared
         with browser.profile_lock() as root:
             async with browser.browser(root) as context:
-                return await read(context, root, request)
+                return await reader(context, root, request)
     except p.SourceError as error:
-        return Result(status=error.status, message=str(error))
+        return result_model(status=error.status, message=str(error))
     except (browser.BrowserError, TimeoutError, OSError):
-        return Result(status="request_failed", message="校园卡消费查询连接失败或超时。")
+        return result_model(status="request_failed", message="校园卡消费查询连接失败或超时。")

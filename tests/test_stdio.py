@@ -55,9 +55,10 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_canteen_crowd"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
-            (["--read-only", "--module", "ecard"], {"fudan_ecard_transactions"}),
+            (["--read-only", "--module", "ecard"], {"fudan_ecard_transactions", "fudan_ecard_summary"}),
             (["--read-only", "--module", "campus", "--ecard"],
-             {"fudan_classroom_availability", "fudan_library_seats", "fudan_canteen_crowd", "fudan_ecard_transactions"}),
+             {"fudan_classroom_availability", "fudan_library_seats", "fudan_canteen_crowd",
+              "fudan_ecard_transactions", "fudan_ecard_summary"}),
             (["--course-only", "--student-mail"], {"fudan_weekly_timetable", "fudan_course_exams"}),
         )
         with tempfile.TemporaryDirectory() as temp:

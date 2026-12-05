@@ -92,14 +92,23 @@ class CanteenQuery(BaseModel):
     campus: Literal["邯郸", "枫林", "江湾", "张江"] | None = None
 
 
-class EcardQuery(BaseModel):
+class EcardDateRange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    source: Literal["ecard"]
     start_day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     end_day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class EcardQuery(EcardDateRange):
+    source: Literal["ecard"]
     page: StrictInt = Field(default=1, ge=1)
     pages: StrictInt = Field(default=3, ge=1, le=10)
+
+
+class EcardSummaryQuery(EcardDateRange):
+    source: Literal["ecard_summary"]
+    group_by: Literal["month", "day"] = "month"
+    top_merchants: StrictInt = Field(default=8, ge=1, le=20)
 
 
 class NoticeQuery(BaseModel):
@@ -110,7 +119,7 @@ class NoticeQuery(BaseModel):
 
 
 Request = (Query | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
-           | OverviewQuery | CanteenQuery | EcardQuery | NoticeQuery)
+           | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | NoticeQuery)
 REQUEST = TypeAdapter(Request)
 
 
