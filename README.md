@@ -236,7 +236,42 @@ tool_timeout_sec = 90
 
 ---
 
-### 4. Cursor
+### 4. ChatGPT / Dot（通过 OpenAI Secure MCP Tunnel）
+
+如果你希望在 **ChatGPT（网页端 / 移动端）** 或 **Dot** 中随时调用，可通过 **OpenAI Secure MCP Tunnel** 打通整条链路：
+
+```text
+ChatGPT / Dot  ──▶  OpenAI Secure MCP Tunnel  ──▶  自托管主机上的 Fudan Campus MCP
+```
+
+- **无需开放公网端口**：由运行 MCP 的主机主动向 OpenAI 发起出站 HTTPS 连接；若部署在常驻 Linux 主机或云服务器上，个人电脑关机后依然可以正常调用。
+- **独立实例部署**：每位用户需在自己的机器上运行 `./deploy/stdio`（或 `serve --student-mail`）与 `tunnel-client`，创建自己的 Tunnel，并使用自己的复旦 UIS 会话。
+
+#### 第 1 步：创建 Tunnel 并启动 `tunnel-client`
+
+1. 前往 [OpenAI Platform Tunnels 设置](https://platform.openai.com/settings/organization/tunnels) 创建一条 Tunnel，并准备仅具备 Tunnels 使用权限的运行密钥。
+2. 在已完成本项目部署与 UIS 登录的主机上，参考官方 [Secure MCP Tunnel 文档](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) 启动 `tunnel-client`，将其对接至本项目的 `./deploy/stdio`（按需追加 `--module` 参数，或直接使用读写模式 `serve --student-mail`）。
+
+#### 第 2 步：在 ChatGPT 网页版添加为自定义插件
+
+1. 使用浏览器打开 [ChatGPT Plugins 入口](https://chatgpt.com/plugins)（官方添加入口目前仅在网页版提供；如果在手机 App 中找不到入口，可用 Safari 或手机浏览器打开网页版操作）。
+2. 点击 **＋ → Add custom MCP server**：
+   - **名称**：填写 `Fudan-campus`（可自定义）
+   - **Connection**：选择 **Tunnel**，并选中你刚才建好的隧道（若列表里看不到，请检查当前 ChatGPT 工作区是否已关联该 Tunnel，以及当前账号是否具备使用权限）
+3. 点击 **Create as a plugin** 完成安装，并在插件详情中检查工具列表；之后如果 MCP 新增了工具，可在同一页面刷新同步。
+
+#### 第 3 步：在 ChatGPT / Dot 中调用与首次联调
+
+1. 新开一个对话，输入 `@` 并选择 **`Fudan-campus`**，即可直接提问：
+   - *「查一条最新的复旦教务通知。」*（**推荐首次测试先问这一句**：该工具无需 UIS 登录，适合快速确认整条 Tunnel 链路已通）
+   - *「用 Fudan-campus 查我下周的课表和已经发布的考试安排。」*
+2. 如果查询课表时返回「需要重新登录」，回到运行 MCP 的主机，通过专用浏览器重新完成一次复旦 UIS 登录恢复会话即可。
+
+> 参考文档：[OpenAI Custom MCP Server 接入说明](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [Secure MCP Tunnel 文档](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [ChatGPT 移动端接入说明](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+
+---
+
+### 5. Cursor
 
 编辑全局配置 `~/.cursor/mcp.json`（或当前工作区 `.cursor/mcp.json`），在 Cursor Settings → **MCP** 中刷新启用：
 
@@ -253,7 +288,7 @@ tool_timeout_sec = 90
 
 ---
 
-### 5. VS Code（GitHub Copilot Agent Mode）
+### 6. VS Code（GitHub Copilot Agent Mode）
 
 在工作区创建 `.vscode/mcp.json`（或通过 Command Palette 运行 `MCP: Open User Configuration`）：
 
@@ -271,7 +306,7 @@ tool_timeout_sec = 90
 
 ---
 
-### 6. Windsurf / Antigravity / Cline / Cherry Studio 等其他客户端
+### 7. Windsurf / Antigravity / Cline / Cherry Studio 等其他客户端
 
 所有支持标准 `stdio` 的客户端均可采用以下通用 JSON 配置：
 
@@ -293,7 +328,7 @@ tool_timeout_sec = 90
 
 ---
 
-### 7. 进阶：接入远端 Linux 服务器（SSH stdio）
+### 8. 进阶：接入远端 Linux 服务器（SSH stdio）
 
 如果你的环境部署在一台远端 Linux 主机（例如校园网内主机或固定 VPS）上，无需暴露公网 HTTP 端口，可直接通过 SSH 通道拉起远端 stdio：
 
