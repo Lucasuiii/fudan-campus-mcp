@@ -438,9 +438,12 @@ def main():
     login_entry.add_argument("--ecard", action="store_true", help="在浏览器打开校园一卡通消费查询")
     clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
     clear.add_argument("--yes", action="store_true", required=True)
-    store = commands.add_parser("store-login", help="将复旦登录资料保存到 Mac 钥匙串")
+    store = commands.add_parser("store-login", help="将复旦登录资料保存到系统安全凭据库")
     store.add_argument("--stdin", action="store_true", help=argparse.SUPPRESS)
-    commands.add_parser("forget-login", help="从 Mac 钥匙串移除本原型保存的登录资料")
+    commands.add_parser("forget-login", help="从系统安全凭据库移除保存的登录资料")
+    store_otp = commands.add_parser("store-otp", help="将复旦 UIS 动态口令（TOTP）密钥保存到 Windows DPAPI")
+    store_otp.add_argument("--stdin", action="store_true", help=argparse.SUPPRESS)
+    commands.add_parser("forget-otp", help="从 Windows DPAPI 移除保存的 UIS 动态口令密钥")
     args = parser.parse_args()
     try:
         if args.command == "login":
@@ -449,13 +452,27 @@ def main():
             with b.profile_lock() as root:
                 b.clear_browser(root)
             print("已清除专用浏览器会话。")
-        elif args.command in {"store-login", "forget-login"}:
-            os.umask(0o077)
+        elif args.command in {"store-login", "forget-login", "store-otp", "forget-otp"}:
+            if sys.platform != "win32":
+                os.umask(0o077)
             root = b.state_dir()
             b.private_dir(root)
             if args.command == "forget-login":
                 credentials.keychain(root, "remove")
                 print("已移除保存的登录资料。")
+            elif args.command == "forget-otp":
+                credentials.remove_otp(root)
+                print("已移除保存的 UIS 动态口令密钥。")
+            elif args.command == "store-otp":
+                if args.stdin:
+                    if sys.stdin.isatty():
+                        raise p.SourceError("invalid_input", "请使用交互提示输入 TOTP 密钥。")
+                    payload = json.loads(sys.stdin.buffer.read(4096))
+                    secret = payload.get("secret", "") if isinstance(payload, dict) else ""
+                else:
+                    secret = getpass.getpass("UIS TOTP 密钥（Base32）：")
+                credentials.store_otp(root, secret)
+                print("已通过 Windows DPAPI 加密保存 UIS 动态口令密钥。")
             else:
                 if args.stdin:
                     if sys.stdin.isatty():
@@ -464,7 +481,10 @@ def main():
                 else:
                     payload = {"username": input("复旦学号：").strip(), "password": getpass.getpass("复旦密码：")}
                 credentials.store(root, **payload)
-                print("已保存到 Mac 钥匙串。")
+                if sys.platform == "win32":
+                    print("已通过 Windows DPAPI 加密保存登录凭据。")
+                else:
+                    print("已保存到 Mac 钥匙串。")
         else:
             configure_tools(args)
             server.run(transport="stdio")

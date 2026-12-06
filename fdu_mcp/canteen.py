@@ -116,16 +116,20 @@ async def read(context, root, operation):
         while loop.time() < until:
             with suppress(browser.BrowserError):
                 if credentials.uis_sign_in(page.url) and not submitted:
-                    if await page.locator(credentials.VERIFY_SELECTOR).count():
-                        raise login_required()
-                    if await page.locator(credentials.ACCOUNT_SELECTOR).count():
+                    if enrollment and canteen_uis.login_context(page.url):
                         if (root / ATTEMPT).exists():
                             raise login_required()
-                        if enrollment and canteen_uis.login_context(page.url):
-                            await canteen_uis.authenticate(page, root, ATTEMPT, enrollment)
-                            submitted = True
-                            until = max(until, loop.time() + 8)
-                        else:
+                        if await page.locator(canteen_uis.CAPTCHA_SELECTOR).count():
+                            raise login_required()
+                        await canteen_uis.authenticate(page, root, ATTEMPT, enrollment)
+                        submitted = True
+                        until = max(until, loop.time() + 10)
+                    else:
+                        if await page.locator(credentials.VERIFY_SELECTOR).count():
+                            raise login_required()
+                        if await page.locator(credentials.ACCOUNT_SELECTOR).count():
+                            if (root / ATTEMPT).exists():
+                                raise login_required()
                             submitted = await credentials.submit_password(page, root, keyboard=True,
                                                                          attempt_file=ATTEMPT)
                 if urlsplit(page.url).netloc == "my.fudan.edu.cn":

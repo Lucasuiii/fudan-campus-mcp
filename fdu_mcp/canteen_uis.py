@@ -6,6 +6,7 @@ import hmac
 import html
 import json
 import re
+import sys
 import time
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -22,6 +23,10 @@ AUTH_EXECUTE = UIS + "/idp/authn/authExecute"
 OTP_WINDOW = "canteen-otp-window.pending"
 CALLBACK = re.compile(r'''https://my\.fudan\.edu\.cn/simple_list/stqk\?[^\s"'<>]+''')
 HUMAN_CHECK_FIELDS = ("verifyCodeRequired", "needVerifyCode", "showVerifyCode", "captchaRequired")
+CAPTCHA_SELECTOR = (
+    'input[name*="captcha" i]:visible, iframe[src*="captcha" i]:visible, '
+    '[class*="geetest_panel"]:visible'
+)
 
 
 def login_required(message="请在专用浏览器完成复旦食堂的 UIS 登录及增强认证。"):
@@ -41,7 +46,11 @@ def login_context(url):
 
 
 def enrolled_credentials(root):
-    raw = credentials.read_rn_credential(OTP_HELPER)
+    raw = (
+        credentials.read_otp_credential(root)
+        if sys.platform == "win32"
+        else credentials.read_rn_credential(OTP_HELPER)
+    )
     if raw is None:
         return None
     try:
@@ -50,7 +59,8 @@ def enrolled_credentials(root):
         seed = otp["secret"]
         if account.username != otp["username"] or not isinstance(seed, str):
             return None
-        key = base64.b32decode(seed + "=" * (-len(seed) % 8))
+        cleaned = re.sub(r"[\s-]+", "", seed).upper()
+        key = base64.b32decode(cleaned + "=" * (-len(cleaned) % 8))
         return (account, key) if key else None
     except (ValueError, TypeError, KeyError):
         return None
@@ -109,21 +119,42 @@ async def authenticate(page, root, attempt_file, enrollment):
     entries = methods.get("data")
     if not isinstance(entries, list) or requires_human(methods):
         raise login_required()
-    chain = next((entry for entry in entries
-                  if isinstance(entry, dict) and entry.get("moduleCode") == "userAndPwd"), None)
-    if not chain or not chain.get("authChainCode") or requires_human(chain):
+
+    supplement_chain = None
+    if methods.get("second") and methods.get("requestNumber"):
+        supplement_chain = next(
+            (
+                entry for entry in entries
+                if isinstance(entry, dict)
+                and entry.get("authChainCode")
+                and not requires_human(entry)
+                and isinstance(entry.get("moduleCodes"), list)
+                and "userAndOtp" in entry.get("moduleCodes")
+            ),
+            None,
+        )
+
+    chain = None if supplement_chain else next(
+        (entry for entry in entries if isinstance(entry, dict) and entry.get("moduleCode") == "userAndPwd"),
+        None,
+    )
+    if supplement_chain is None and (not chain or not chain.get("authChainCode") or requires_human(chain)):
         raise login_required()
-    public_key = await response_json(await client.get(UIS + "/idp/authn/getJsPublicKey",
-                                                      headers=headers, timeout=8000, max_redirects=0))
-    try:
-        public_key = load_der_public_key(base64.b64decode(public_key["data"], validate=True))
-        if not isinstance(public_key, rsa.RSAPublicKey):
-            raise ValueError
-        password = base64.b64encode(public_key.encrypt(account.password.encode(), padding.PKCS1v15())).decode()
-    except (KeyError, TypeError, ValueError):
-        raise parsers.changed("无法识别复旦 UIS 公钥。") from None
+
+    password = None
+    if supplement_chain is None:
+        public_key = await response_json(await client.get(UIS + "/idp/authn/getJsPublicKey",
+                                                          headers=headers, timeout=8000, max_redirects=0))
+        try:
+            public_key = load_der_public_key(base64.b64decode(public_key["data"], validate=True))
+            if not isinstance(public_key, rsa.RSAPublicKey):
+                raise ValueError
+            password = base64.b64encode(public_key.encrypt(account.password.encode(), padding.PKCS1v15())).decode()
+        except (KeyError, TypeError, ValueError):
+            raise parsers.changed("无法识别复旦 UIS 公钥。") from None
+
     marker = root / attempt_file
-    if login_context(page.url) != info or await page.locator(credentials.VERIFY_SELECTOR).count():
+    if login_context(page.url) != info or await page.locator(CAPTCHA_SELECTOR).count():
         raise login_required()
     window_file = root / OTP_WINDOW
     if window_file.exists() and window_file.read_text(encoding="ascii") == str(int(time.time() // 30)):
@@ -132,7 +163,8 @@ async def authenticate(page, root, attempt_file, enrollment):
         marker.touch(mode=0o600, exist_ok=False)
     except FileExistsError:
         raise login_required() from None
-    request_type = methods.get("requestType") or chain.get("requestType") or "chain_type"
+    active_chain = supplement_chain or chain
+    request_type = methods.get("requestType") or active_chain.get("requestType") or "chain_type"
 
     async def execute(payload):
         response = await response_json(await client.post(AUTH_EXECUTE,
@@ -141,18 +173,29 @@ async def authenticate(page, root, attempt_file, enrollment):
             raise login_required()
         return response
 
-    first = await execute({"authModuleCode": "userAndPwd", "authChainCode": chain["authChainCode"],
-                           "authPara": {"loginName": account.username, "password": password, "verifyCode": ""}})
-    if first.get("second"):
-        modules = first.get("moduleCodes")
-        if (not isinstance(modules, list) or "userAndOtp" not in modules
-                or not first.get("authChainCode") or not first.get("requestNumber")
-                or first.get("userName") not in (None, "", account.username)):
+    if supplement_chain is not None:
+        if methods.get("userName") not in (None, "", account.username):
             raise login_required()
         code = await next_code(root, key)
-        first = await execute({"authModuleCode": "userAndOtp", "authChainCode": first["authChainCode"],
-                               "requestNumber": first["requestNumber"],
-                               "authPara": {"loginName": account.username, "otpCode": code}})
+        first = await execute({
+            "authModuleCode": "userAndOtp",
+            "authChainCode": supplement_chain["authChainCode"],
+            "requestNumber": methods["requestNumber"],
+            "authPara": {"loginName": account.username, "otpCode": code},
+        })
+    else:
+        first = await execute({"authModuleCode": "userAndPwd", "authChainCode": chain["authChainCode"],
+                               "authPara": {"loginName": account.username, "password": password, "verifyCode": ""}})
+        if first.get("second"):
+            modules = first.get("moduleCodes")
+            if (not isinstance(modules, list) or "userAndOtp" not in modules
+                    or not first.get("authChainCode") or not first.get("requestNumber")
+                    or first.get("userName") not in (None, "", account.username)):
+                raise login_required()
+            code = await next_code(root, key)
+            first = await execute({"authModuleCode": "userAndOtp", "authChainCode": first["authChainCode"],
+                                   "requestNumber": first["requestNumber"],
+                                   "authPara": {"loginName": account.username, "otpCode": code}})
     token = first.get("loginToken")
     if first.get("second") or not isinstance(token, str) or not token:
         raise login_required()

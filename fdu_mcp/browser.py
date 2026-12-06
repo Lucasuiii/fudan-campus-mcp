@@ -1,13 +1,25 @@
-import fcntl
 import json
 import os
 import re
 import shutil
 import stat
 import sys
-from contextlib import asynccontextmanager, contextmanager
+import time
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+
+if sys.platform == "win32":
+    import msvcrt
+    try:
+        import win32crypt
+    except ImportError:
+        win32crypt = None
+    fcntl = None
+else:
+    import fcntl
+    msvcrt = None
+    win32crypt = None
 
 from bs4 import BeautifulSoup
 from playwright.async_api import Error as BrowserError, async_playwright
@@ -31,30 +43,57 @@ class ProfileBusy(SourceError):
 def state_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/fudan-course-mcp"
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app_data) if local_app_data else Path.home() / "AppData/Local"
+        return base / "fudan-course-mcp"
     return Path.home() / ".local/state/fudan-course-mcp"
 
 
 def private_dir(path: Path) -> None:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     metadata = path.lstat()
-    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o700):
+    if not stat.S_ISDIR(metadata.st_mode) or path.is_symlink():
         raise SourceError("request_failed", "会话目录须由当前运行用户独占，权限须为 0700。")
+    if sys.platform != "win32":
+        if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise SourceError("request_failed", "会话目录须由当前运行用户独占，权限须为 0700。")
 
 
 @contextmanager
 def profile_lock():
-    if os.getuid() == 0:
-        raise SourceError("request_failed", "请用专用普通用户运行浏览器。")
-    os.umask(0o077)
+    if sys.platform != "win32":
+        if os.getuid() == 0:
+            raise SourceError("request_failed", "请用专用普通用户运行浏览器。")
+        os.umask(0o077)
     root = state_dir()
     private_dir(root)
-    with (root / "profile.lock").open("a") as guard:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ProfileBusy() from None
-        yield root
+    lock_path = root / "profile.lock"
+    if sys.platform == "win32":
+        with lock_path.open("a+b") as guard:
+            if guard.tell() == 0:
+                guard.write(b"0")
+                guard.flush()
+            guard.seek(0)
+            try:
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise ProfileBusy() from None
+            try:
+                yield root
+            finally:
+                guard.seek(0)
+                try:
+                    msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    else:
+        with lock_path.open("a") as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ProfileBusy() from None
+            yield root
 
 
 def read_routes(root: Path) -> dict:
@@ -62,7 +101,7 @@ def read_routes(root: Path) -> dict:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return data
     except (OSError, ValueError):
@@ -95,6 +134,64 @@ def clear_browser(root: Path) -> None:
     (root / "webvpn-manual-login-required").unlink(missing_ok=True)
     (root / "classroom-building-catalog.json").unlink(missing_ok=True)
     (root / "published-exams-text.json").unlink(missing_ok=True)
+    (root / "win-session-cookies.dpapi").unlink(missing_ok=True)
+    (root / ".win-session-cookies.tmp").unlink(missing_ok=True)
+
+
+def _is_fudan_cookie(cookie: dict) -> bool:
+    domain = str(cookie.get("domain") or "").lstrip(".").lower()
+    return domain == "fudan.edu.cn" or domain.endswith(".fudan.edu.cn")
+
+
+def _load_win_cookies(root: Path) -> list[dict]:
+    if sys.platform != "win32" or win32crypt is None:
+        return []
+    path = root / "win-session-cookies.dpapi"
+    if not path.is_file():
+        return []
+    try:
+        raw = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 0)[1]
+        items = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    now = time.time()
+    valid = []
+    for item in items:
+        if not isinstance(item, dict) or not _is_fudan_cookie(item):
+            continue
+        expires = item.get("expires", -1)
+        if isinstance(expires, (int, float)) and (expires == -1 or expires > now):
+            valid.append(item)
+    return valid
+
+
+def _save_win_cookies(root: Path, cookies: list[dict]) -> None:
+    if sys.platform != "win32" or win32crypt is None:
+        return
+    now = time.time()
+    merged: dict[tuple[str, str, str], dict] = {}
+    for item in _load_win_cookies(root):
+        key = (str(item.get("domain", "")), str(item.get("path", "/")), str(item.get("name", "")))
+        merged[key] = item
+    for item in cookies:
+        if not isinstance(item, dict) or not _is_fudan_cookie(item):
+            continue
+        expires = item.get("expires", -1)
+        if isinstance(expires, (int, float)) and (expires == -1 or expires > now):
+            key = (str(item.get("domain", "")), str(item.get("path", "/")), str(item.get("name", "")))
+            merged[key] = item
+    if not merged:
+        return
+    try:
+        payload = json.dumps(list(merged.values())).encode("utf-8")
+        encrypted = win32crypt.CryptProtectData(payload, None, None, None, None, 0)
+        temporary = root / ".win-session-cookies.tmp"
+        temporary.write_bytes(encrypted)
+        temporary.replace(root / "win-session-cookies.dpapi")
+    except Exception:
+        pass
 
 
 def prepare_browser(root: Path) -> Path:
@@ -103,7 +200,7 @@ def prepare_browser(root: Path) -> Path:
     default = profile / "Default"
     default.mkdir(exist_ok=True)
     preferences = default / "Preferences"
-    data = json.loads(preferences.read_text()) if preferences.exists() else {}
+    data = json.loads(preferences.read_text(encoding="utf-8")) if preferences.exists() else {}
     data["credentials_enable_service"] = False
     data.setdefault("profile", {})["password_manager_enabled"] = False
     data.setdefault("autofill", {}).update(profile_enabled=False, credit_card_enabled=False)
@@ -117,11 +214,14 @@ async def browser(root: Path, *, manual: bool = False):
     if not manual and not profile.exists():
         raise login_required()
     profile = prepare_browser(root)
+    # Default to direct connection for *.fudan.edu.cn; set FDU_MCP_KEEP_PROXY=1 to keep system proxy.
+    direct = [] if os.environ.get("FDU_MCP_KEEP_PROXY") else ["--no-proxy-server"]
     args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
-            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3"]
+            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *direct]
     async with async_playwright() as playwright:
         options = (
-            {"channel": "chrome"} if sys.platform == "darwin" or Path("/usr/bin/google-chrome").is_file()
+            {"channel": "chrome"}
+            if sys.platform in {"darwin", "win32"} or Path("/usr/bin/google-chrome").is_file()
             else {"executable_path": "/usr/bin/chromium"}
         )
         context = await playwright.chromium.launch_persistent_context(
@@ -129,11 +229,18 @@ async def browser(root: Path, *, manual: bool = False):
             accept_downloads=False, timezone_id="Asia/Shanghai", locale="zh-CN", **options,
         )
         try:
+            saved_cookies = _load_win_cookies(root)
+            if saved_cookies:
+                with suppress(BrowserError, ValueError):
+                    await context.add_cookies(saved_cookies)
             if not manual:
                 # Disables browser HTTP caching for queries. The API requests also send no-cache.
                 await context.route("**/*", lambda route: route.continue_())
             yield context
         finally:
+            if sys.platform == "win32":
+                with suppress(BrowserError, OSError, ValueError):
+                    _save_win_cookies(root, await context.cookies())
             await context.close()
 
 
