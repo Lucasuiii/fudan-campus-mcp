@@ -1,5 +1,6 @@
 import base64
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -68,3 +69,45 @@ class CanteenUisTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.client.post.await_count, 2)
                 next_code.assert_not_awaited()
                 self.assertTrue(marker.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI OTP storage test")
+    def test_windows_dpapi_otp_enrollment_and_cleanup(self):
+        from fdu_mcp import credentials
+
+        credentials.store(self.root, "fictional", "example-password")
+        credentials.store_otp(self.root, "gezd gnbs gv2w q33n")
+        enrolled = uis.enrolled_credentials(self.root)
+        self.assertIsNotNone(enrolled)
+        account, key = enrolled
+        self.assertEqual(account.username, "fictional")
+        self.assertTrue(key)
+        credentials.remove_otp(self.root)
+        self.assertIsNone(uis.enrolled_credentials(self.root))
+        credentials.store_otp(self.root, "GEZDGNBVGY3TQOJQ")
+        credentials.keychain(self.root, "remove")
+        self.assertIsNone(uis.enrolled_credentials(self.root))
+
+    async def test_supplement_type_submits_otp_directly(self):
+        supplement = reply({
+            "code": 200,
+            "second": True,
+            "requestType": "supplement_type",
+            "requestNumber": "supp-req",
+            "userName": "fictional",
+            "data": [{"authChainCode": "supp-chain", "moduleCode": None, "moduleCodes": ["qr", "userAndOtp"]}],
+        })
+        callback = uis.CANTEEN_URL + "?ticket=supp-ticket"
+        self.client.post.side_effect = [
+            supplement,
+            reply({"code": 200, "loginToken": "supp-token"}),
+            reply(document=f'<script>location.href="{callback}";</script>'),
+        ]
+        with patch.object(uis, "next_code", AsyncMock(return_value="654321")):
+            await uis.authenticate(self.page, self.root, "supp.pending", self.enrollment)
+        otp = self.client.post.await_args_list[1].kwargs["data"]
+        self.assertEqual(otp["requestType"], "supplement_type")
+        self.assertEqual(otp["authModuleCode"], "userAndOtp")
+        self.assertEqual(otp["authChainCode"], "supp-chain")
+        self.assertEqual(otp["requestNumber"], "supp-req")
+        self.assertEqual(otp["authPara"], {"loginName": "fictional", "otpCode": "654321"})
+        self.page.goto.assert_awaited_once_with(callback, wait_until="commit", timeout=14000)

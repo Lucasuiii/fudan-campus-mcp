@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +56,9 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             library.save_token(root, "fixture")
             self.assertEqual(library.load_token(root), "fixture")
             token_path = root / library.SESSION_FILE
-            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
-            token_path.chmod(0o644)
-            self.assertIsNone(library.load_token(root))
+            if sys.platform != "win32":
+                self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+                token_path.chmod(0o644)
+                self.assertIsNone(library.load_token(root))
+            else:
+                self.assertTrue(token_path.is_file())

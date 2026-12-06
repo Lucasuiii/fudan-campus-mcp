@@ -27,13 +27,15 @@ class GatewayRequest:
 
 
 def save_private_json(path: Path, payload):
-    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as output:
-        temporary = Path(output.name)
-        try:
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as output:
+            temporary = Path(output.name)
             json.dump(payload, output)
             output.flush()
-            os.replace(temporary, path)
-        finally:
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
