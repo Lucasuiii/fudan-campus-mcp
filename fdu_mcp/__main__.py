@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
-from . import academic, canteen, classrooms, credentials, ecard, ecard_summary, elearning, notices, student_mail
+from . import academic, bus, canteen, classrooms, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
 from . import library
 from . import live, overview
 from . import parsers as p
@@ -95,6 +95,104 @@ async def fudan_ecard_summary(
     return await ecard_summary.query(live.EcardSummaryQuery(
         source="ecard_summary", start_day=start_day, end_day=end_day, group_by=group_by, top_merchants=top_merchants,
     ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_ecard_balance() -> ecard_balance.Result:
+    """只读查本人复旦校园一卡通当前实时余额、卡状态、可用校区与有效期。金额为人民币元。"""
+    return await ecard_balance.query(live.EcardBalanceQuery(source="ecard_balance"))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_dorm_electricity(
+    records_limit: Annotated[StrictInt, Field(ge=0, le=100, description="近期每日用电记录条数上限。")] = 10,
+    recharge_limit: Annotated[StrictInt, Field(ge=0, le=50, description="电费充值历史条数上限。")] = 10,
+) -> electricity.Result:
+    """只读查宿舍当前剩余电量（度）、已用与总电量，以及近期每日用电记录和电费充值历史。"""
+    return await electricity.query(live.ElectricityQuery(
+        source="electricity", records_limit=records_limit, recharge_limit=recharge_limit,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_bus_schedule(
+    from_campus: Annotated[str, Field(min_length=1, max_length=40, description="出发校区，如 邯郸、江湾、枫林、张江。")] | None = None,
+    to_campus: Annotated[str, Field(min_length=1, max_length=40, description="到达校区，如 邯郸、江湾、枫林、张江。")] | None = None,
+    holiday: StrictBool | None = None,
+    after_time: ClassroomClock | None = None,
+) -> bus.Result:
+    """只读查复旦校区间校车时刻表。holiday 留空时按今天是否周末自动判断；可按出发/到达校区和发车时刻下限筛选。"""
+    return await bus.query(live.BusQuery(
+        source="bus", from_campus=from_campus, to_campus=to_campus, holiday=holiday, after_time=after_time,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_library_occupancy(
+    keyword: Annotated[str, Field(min_length=1, max_length=60, description="可选馆区关键词，如 理科、文科、医科、江湾、张江。")] | None = None,
+) -> library_occupancy.Result:
+    """只读查复旦各图书馆当前实时在馆人数、剩余可进人数与开放时间，无需登录。"""
+    return await library_occupancy.query(keyword=keyword)
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_ehall_apps(
+    keyword: Annotated[str, Field(min_length=1, max_length=120, description="应用关键词（多词用空格分隔），如 体测、奖学金、学籍。")] | None = None,
+    category: Annotated[str, Field(min_length=1, max_length=60, description="可选应用分类筛选。")] | None = None,
+    limit: Annotated[StrictInt, Field(ge=1, le=100)] = 30,
+) -> ehall.AppsResult:
+    """只读搜索复旦网上办事服务大厅（ehall.fudan.edu.cn）服务与应用入口，找到链接后可用 fudan_ehall_read 查看内容。"""
+    return await ehall.query_apps(live.EhallAppsQuery(
+        source="ehall_apps", keyword=keyword, category=category, limit=limit,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_ehall_read(
+    url: Annotated[str, Field(min_length=8, max_length=500, description="复旦校内页面 URL（*.fudan.edu.cn，内网 10.x.x.x 需设 webvpn=true）。")],
+    webvpn: StrictBool = False,
+    wait_seconds: Annotated[StrictInt, Field(ge=1, le=15)] = 3,
+    max_chars: Annotated[StrictInt, Field(ge=1000, le=50000)] = 12000,
+) -> ehall.PageResult:
+    """通用只读查看任意复旦校内页面，自动提取标题、正文、表格、站内链接及只读 GET JSON 数据。只看，不点击不提交。"""
+    return await ehall.query_page(live.EhallReadQuery(
+        source="ehall_read", url=url, webvpn=webvpn, wait_seconds=wait_seconds, max_chars=max_chars,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_school_notices(
+    source: Annotated[str, Field(min_length=1, max_length=60, description="部门或院系 ID/名称/简称（如 未来信息创新学院、fit、研究生院、gs、总务处）。留空则返回全部 42 个支持来源列表。")] | None = None,
+    keyword: Annotated[str, Field(min_length=1, max_length=100, description="可选标题关键词筛选。")] | None = None,
+    limit: Annotated[StrictInt, Field(ge=1, le=50)] = 15,
+) -> school_notices.ListResult:
+    """免登录查复旦 42 个学校部门与院系官网通知（含未来信息创新学院、研究生院、教务处、总务处等）。不传 source 时返回全部来源清单。"""
+    return await school_notices.query_list(source=source, keyword=keyword, limit=limit)
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_school_notice_detail(
+    url: Annotated[str, Field(min_length=8, max_length=500, description="复旦官网通知文章链接（*.fudan.edu.cn）。")],
+) -> school_notices.DetailResult:
+    """免登录读取复旦各部门与院系官网通知正文、发布日期与附件链接。"""
+    return await school_notices.query_detail(url=url)
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_jw_grades(
+    semester_id: Semester | None = None,
+    include_rank: StrictBool = True,
+) -> student_record.GradesResult:
+    """只读查个人本科各学期课程成绩、学分、绩点、加权 GPA，以及可选的官方总 GPA 与专业/院系排名。"""
+    return await student_record.query_grades(live.GradesQuery(
+        source="grades", semester_id=semester_id, include_rank=include_rank,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_jw_curriculum() -> student_record.CurriculumResult:
+    """只读查本人本科培养方案完成情况（各模块要求学分、已获学分、在修学分、尚需学分及明细文本）。"""
+    return await student_record.query_curriculum(live.CurriculumQuery(source="curriculum"))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -275,17 +373,20 @@ async def fudan_classroom_availability(
 TOOL_MODULES = {
     "academic": (
         fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
-        fudan_jw_notices, fudan_jw_notice_detail, fudan_jw_teaching_week, fudan_jw_semesters,
+        fudan_jw_notices, fudan_jw_notice_detail, fudan_school_notices, fudan_school_notice_detail,
+        fudan_jw_teaching_week, fudan_jw_semesters,
         fudan_jw_selected_courses, fudan_jw_lessons, fudan_jw_syllabus,
+        fudan_jw_grades, fudan_jw_curriculum,
         fudan_elearning_courses, fudan_elearning_assignments, fudan_elearning_announcements, fudan_elearning_course_updates,
         fudan_elearning_course_files, fudan_elearning_assignment_detail,
     ),
     "campus": (
         fudan_classroom_availability, fudan_library_seats, fudan_library_book_seat,
-        fudan_canteen_crowd,
+        fudan_library_occupancy, fudan_canteen_crowd, fudan_dorm_electricity, fudan_bus_schedule,
+        fudan_ehall_apps, fudan_ehall_read,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
-    "ecard": (fudan_ecard_transactions, fudan_ecard_summary),
+    "ecard": (fudan_ecard_transactions, fudan_ecard_summary, fudan_ecard_balance),
 }
 
 
@@ -364,6 +465,20 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     return await ecard.read(context, root, request)
                 if isinstance(request, live.EcardSummaryQuery):
                     return await ecard_summary.read(context, root, request)
+                if isinstance(request, live.EcardBalanceQuery):
+                    return await ecard_balance.read(context, root, request)
+                if isinstance(request, live.ElectricityQuery):
+                    return await electricity.read(context, root, request)
+                if isinstance(request, live.BusQuery):
+                    return await bus.read(context, root, request)
+                if isinstance(request, live.EhallAppsQuery):
+                    return await ehall.read_apps(context, root, request)
+                if isinstance(request, live.EhallReadQuery):
+                    return await ehall.read_page(context, root, request)
+                if isinstance(request, live.GradesQuery):
+                    return await student_record.read_grades(context, root, request)
+                if isinstance(request, live.CurriculumQuery):
+                    return await student_record.read_curriculum(context, root, request)
                 return await read_from_browser(context, root, request)
 
             async with live.serve(root, read) as login_lock:
