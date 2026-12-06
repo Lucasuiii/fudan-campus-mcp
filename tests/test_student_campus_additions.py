@@ -39,6 +39,67 @@ class StudentRecordTest(unittest.TestCase):
         self.assertIsNotNone(rank)
         self.assertEqual((rank.gpa, rank.ranking, rank.total, rank.major), (3.85, 3, 2, "电子信息"))
 
+    def test_parse_gpa_index_and_major_range_merge(self):
+        html = """
+        <form id="search-form">
+          <select name="startDate">
+            <option value="">...</option>
+            <option value="2026-03-01">2025-2026学年2学期</option>
+            <option value="2025-09-07">2025-2026学年1学期</option>
+          </select>
+          <select name="endDate">
+            <option value="">...</option>
+            <option value="2026-07-04">2025-2026学年2学期</option>
+            <option value="2026-01-10">2025-2026学年1学期</option>
+          </select>
+          <input name="grade" value="2025" type="hidden" />
+          <input name="departmentAssoc" value="5223" type="hidden" />
+        </form>
+        <script>
+          var majorId = 509;
+        </script>
+        """
+        meta = student_record.parse_gpa_index(html)
+        self.assertEqual((meta["grade"], meta["department_id"], meta["major_id"]), ("2025", "5223", "509"))
+        self.assertEqual(len(meta["terms"]), 2)
+        self.assertEqual((meta["terms"][0].semester, meta["terms"][0].start_date, meta["terms"][0].end_date),
+                         ("2025-2026学年2学期", "2026-03-01", "2026-07-04"))
+
+        names = {"505": "2025-2026学年第二学期", "485": "2025-2026学年第一学期"}
+        # Automatic semester_id linkage
+        self.assertEqual(
+            student_record.resolve_rank_dates(meta["terms"], names, "505", None, None),
+            ("2026-03-01", "2026-07-04"),
+        )
+        # Explicit cross-semester range
+        self.assertEqual(
+            student_record.resolve_rank_dates(meta["terms"], names, None, "2025-2026学年1学期", "2025-2026学年2学期"),
+            ("2025-09-07", "2026-07-04"),
+        )
+        # Direct ISO dates
+        self.assertEqual(
+            student_record.resolve_rank_dates(meta["terms"], names, None, "2025-09-07", "2026-01-10"),
+            ("2025-09-07", "2026-01-10"),
+        )
+        # Reversed range raises invalid_input
+        with self.assertRaises(SourceError) as ctx:
+            student_record.resolve_rank_dates(meta["terms"], names, None, "2026-03-01", "2026-01-10")
+        self.assertEqual(ctx.exception.status, "invalid_input")
+        # Unknown explicit semester raises invalid_input
+        with self.assertRaises(SourceError) as ctx2:
+            student_record.resolve_rank_dates(meta["terms"], names, None, "不存在学期", None)
+        self.assertEqual(ctx2.exception.status, "invalid_input")
+
+        dept_rank = student_record.GpaRank(gpa=3.78, credits=50.0, ranking=74, total=215, major="电子信息", department="未来院", grade="2025")
+        major_rank = student_record.GpaRank(gpa=3.78, credits=50.0, ranking=29, total=114, major="电子信息", department="未来院", grade="2025")
+        merged = student_record.merge_gpa_ranks(
+            dept_rank, major_rank, start_date="2025-09-07", end_date="2026-07-04", terms=meta["terms"],
+        )
+        self.assertIsNotNone(merged)
+        self.assertEqual((merged.ranking, merged.total, merged.major_ranking, merged.major_total), (74, 215, 29, 114))
+        self.assertEqual((merged.start_date, merged.end_date), ("2025-09-07", "2026-07-04"))
+        self.assertEqual(len(merged.available_terms or []), 2)
+
     def test_parse_curriculum_json_and_html(self):
         j = json.dumps({
             "nameZh": "本科培养方案",

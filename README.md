@@ -79,7 +79,7 @@
 | `fudan_jw_selected_courses` | `semester_id`（可选） | 只读 | 当前或指定学期已排课课程与教学班代码 |
 | `fudan_jw_lessons` | `keyword`, `semester_id`, `page`, `size` | 只读 | 本科全校开课查询（教学班 ID、教师、学分、限选/已选人数、考核方式、授课语言等） |
 | `fudan_jw_syllabus` | `lesson_id` | 只读 | 读取指定教学班的教学大纲与考核方式 |
-| `fudan_jw_grades` | `semester_id`（可选）, `include_rank`（默认 `true`） | 只读 | 本科各学期课程成绩、学分、绩点、加权 GPA 与可选官方 GPA/排名 |
+| `fudan_jw_grades` | `semester_id`（可选）, `include_rank`（默认 `true`）, `rank_start_semester`, `rank_end_semester` | 只读 | 本科各学期课程成绩、学分、绩点、加权 GPA，以及官方实时 GPA、院系排名、专业排名与学期区间排名 |
 | `fudan_jw_curriculum` | 无 | 只读 | 个人本科培养方案完成情况（各模块应修/已修/尚需学分及修读明细） |
 | `fudan_jw_notices` | `keyword`, `since`, `limit`, `pages`（最多 5 页） | 只读 | 教务处公开通知列表（**无需登录**），返回标题、日期与原文链接 |
 | `fudan_jw_notice_detail` | `url` | 只读 | 教务通知正文与同站附件链接（部分正文需 UIS 登录） |

@@ -4,6 +4,7 @@ import re
 from contextlib import suppress
 from datetime import datetime
 from typing import Literal
+from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
@@ -15,6 +16,8 @@ GPA_INDEX = "/student/for-std/grade/my-gpa/search-index/{student_id}"
 GPA_SEARCH = "/student/for-std/grade/my-gpa/search"
 PROGRAM_PAGE = "/student/for-std/program-completion-preview"
 NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAJOR_ID_RE = re.compile(r"\b(?:var|let|const)\s+majorId\s*=\s*['\"]?(\d+)['\"]?")
 
 
 class CourseGrade(BaseModel):
@@ -35,14 +38,25 @@ class SemesterGrades(BaseModel):
     courses: list[CourseGrade]
 
 
+class GpaTermRange(BaseModel):
+    semester: str
+    start_date: str | None = None
+    end_date: str | None = None
+
+
 class GpaRank(BaseModel):
     gpa: float | None = None
     credits: float | None = None
     ranking: int | None = None
     total: int | None = None
+    major_ranking: int | None = None
+    major_total: int | None = None
     major: str | None = None
     department: str | None = None
     grade: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    available_terms: list[GpaTermRange] | None = None
 
 
 class GradesResult(BaseModel):
@@ -174,6 +188,131 @@ def parse_gpa_rank(body: str, student_number: str | None) -> GpaRank | None:
     )
 
 
+def parse_gpa_index(html: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    grade_inp = soup.select_one('input[name="grade"]')
+    dept_inp = soup.select_one('input[name="departmentAssoc"]')
+    major_inp = soup.select_one('input[name="majorAssoc"], select[name="majorAssoc"]')
+    grade_val = _text(grade_inp.get("value")) if grade_inp else None
+    dept_val = _text(dept_inp.get("value")) if dept_inp else None
+    major_val = _text(major_inp.get("value")) if major_inp else None
+    if not major_val:
+        match = MAJOR_ID_RE.search(html)
+        if match and match.group(1) != "0":
+            major_val = match.group(1)
+
+    term_map: dict[str, dict[str, str | None]] = {}
+    order: list[str] = []
+    for field_name, attr in (("startDate", "start_date"), ("endDate", "end_date")):
+        sel = soup.select_one(f'select[name="{field_name}"]')
+        if sel is None:
+            continue
+        for opt in sel.select("option"):
+            val = _text(opt.get("value"))
+            label = _text(opt.get_text(" ", strip=True))
+            if not val or not DATE_RE.fullmatch(val) or not label:
+                continue
+            if label not in term_map:
+                term_map[label] = {"start_date": None, "end_date": None}
+                order.append(label)
+            term_map[label][attr] = val
+
+    terms = [
+        GpaTermRange(semester=label, start_date=term_map[label]["start_date"], end_date=term_map[label]["end_date"])
+        for label in order
+    ]
+    return {
+        "grade": grade_val,
+        "department_id": dept_val,
+        "major_id": major_val,
+        "terms": terms,
+    }
+
+
+def _norm_term_label(label: str) -> str:
+    text = re.sub(r"\s+", "", label)
+    text = text.replace("第一学期", "1学期").replace("第二学期", "2学期").replace("第三学期", "3学期")
+    return text
+
+
+def _match_term_date(
+    spec: str,
+    bound: Literal["start", "end"],
+    terms: list[GpaTermRange],
+    semester_names: dict[str, str],
+) -> str | None:
+    cleaned = spec.strip()
+    if DATE_RE.fullmatch(cleaned):
+        return cleaned
+    candidate_label = semester_names.get(cleaned, cleaned)
+    norm_target = _norm_term_label(candidate_label)
+    attr = "start_date" if bound == "start" else "end_date"
+    for term in terms:
+        if _norm_term_label(term.semester) == norm_target:
+            return getattr(term, attr)
+    return None
+
+
+def resolve_rank_dates(
+    terms: list[GpaTermRange],
+    semester_names: dict[str, str],
+    semester_id: str | None,
+    rank_start: str | None,
+    rank_end: str | None,
+) -> tuple[str | None, str | None]:
+    explicit = rank_start is not None or rank_end is not None
+    start_date: str | None = None
+    end_date: str | None = None
+    if explicit:
+        available = "、".join(t.semester for t in terms) if terms else "无"
+        if rank_start is not None:
+            start_date = _match_term_date(rank_start, "start", terms, semester_names)
+            if not start_date:
+                raise p.SourceError("invalid_input", f"未找到起始学期 {rank_start!r}；可选学期：{available}，或传 YYYY-MM-DD 日期。")
+        if rank_end is not None:
+            end_date = _match_term_date(rank_end, "end", terms, semester_names)
+            if not end_date:
+                raise p.SourceError("invalid_input", f"未找到结束学期 {rank_end!r}；可选学期：{available}，或传 YYYY-MM-DD 日期。")
+    elif semester_id:
+        start_date = _match_term_date(semester_id, "start", terms, semester_names)
+        end_date = _match_term_date(semester_id, "end", terms, semester_names)
+        if not (start_date and end_date):
+            start_date = None
+            end_date = None
+
+    if start_date and end_date and start_date > end_date:
+        raise p.SourceError("invalid_input", f"起始日期 {start_date} 不能晚于结束日期 {end_date}。")
+    return start_date, end_date
+
+
+def merge_gpa_ranks(
+    dept_rank: GpaRank | None,
+    major_rank: GpaRank | None,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    terms: list[GpaTermRange] | None = None,
+) -> GpaRank | None:
+    if dept_rank is None and major_rank is None:
+        return None
+    primary = dept_rank or major_rank
+    assert primary is not None
+    return GpaRank(
+        gpa=primary.gpa if primary.gpa is not None else (major_rank.gpa if major_rank else None),
+        credits=primary.credits if primary.credits is not None else (major_rank.credits if major_rank else None),
+        ranking=dept_rank.ranking if dept_rank else None,
+        total=dept_rank.total if dept_rank else None,
+        major_ranking=major_rank.ranking if major_rank else None,
+        major_total=major_rank.total if major_rank else None,
+        major=primary.major or (major_rank.major if major_rank else None),
+        department=primary.department or (major_rank.department if major_rank else None),
+        grade=primary.grade or (major_rank.grade if major_rank else None),
+        start_date=start_date,
+        end_date=end_date,
+        available_terms=terms or None,
+    )
+
+
 def _student_number(root, table: dict) -> str | None:
     code = _text(str(table.get("code"))) if table.get("code") is not None else None
     if code:
@@ -238,21 +377,47 @@ async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
 
         rank = None
         if request.include_rank:
+            idx_url = base + GPA_INDEX.format(student_id=student_id)
+            idx_meta = None
             with suppress(p.SourceError, browser.BrowserError, OSError, ValueError):
-                idx_url = base + GPA_INDEX.format(student_id=student_id)
                 idx_html = await browser.get_body(context, idx_url, referer)
-                soup = BeautifulSoup(idx_html, "html.parser")
-                grade_inp = soup.select_one('input[name="grade"]')
-                dept_inp = soup.select_one('input[name="departmentAssoc"]')
-                grade_val = grade_inp.get("value") if grade_inp else None
-                dept_val = dept_inp.get("value") if dept_inp else None
+                idx_meta = parse_gpa_index(idx_html)
+
+            if idx_meta is not None:
+                terms = idx_meta["terms"]
+                start_date, end_date = resolve_rank_dates(
+                    terms, names, request.semester_id,
+                    request.rank_start_semester, request.rank_end_semester,
+                )
+                grade_val = idx_meta["grade"]
+                dept_val = idx_meta["department_id"]
+                major_val = idx_meta["major_id"]
                 if grade_val and dept_val:
-                    search_url = (
-                        f"{base}{GPA_SEARCH}?studentAssoc={student_id}"
-                        f"&grade={grade_val}&departmentAssoc={dept_val}&majorAssoc="
+                    base_params: list[tuple[str, str]] = [
+                        ("studentAssoc", student_id),
+                        ("grade", grade_val),
+                        ("departmentAssoc", dept_val),
+                    ]
+                    if start_date:
+                        base_params.append(("startDate", start_date))
+                    if end_date:
+                        base_params.append(("endDate", end_date))
+
+                    dept_rank = None
+                    major_rank = None
+                    with suppress(p.SourceError, browser.BrowserError, OSError, ValueError):
+                        dept_url = f"{base}{GPA_SEARCH}?{urlencode(base_params + [('majorAssoc', '')])}"
+                        dept_body = await browser.get_body(context, dept_url, idx_url, xhr=True)
+                        dept_rank = parse_gpa_rank(dept_body, stu_no)
+                    if major_val:
+                        with suppress(p.SourceError, browser.BrowserError, OSError, ValueError):
+                            major_url = f"{base}{GPA_SEARCH}?{urlencode(base_params + [('majorAssoc', major_val)])}"
+                            major_body = await browser.get_body(context, major_url, idx_url, xhr=True)
+                            major_rank = parse_gpa_rank(major_body, stu_no)
+                    rank = merge_gpa_ranks(
+                        dept_rank, major_rank,
+                        start_date=start_date, end_date=end_date, terms=terms,
                     )
-                    rank_body = await browser.get_body(context, search_url, idx_url, xhr=True)
-                    rank = parse_gpa_rank(rank_body, stu_no)
 
         return GradesResult(
             status="ok" if semesters else "empty",

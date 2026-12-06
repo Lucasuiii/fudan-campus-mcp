@@ -124,6 +124,8 @@ class GradesQuery(BaseModel):
     source: Literal["grades"]
     semester_id: str | None = Field(default=None, pattern=r"^[0-9]{1,10}$")
     include_rank: bool = True
+    rank_start_semester: str | None = Field(default=None, min_length=1, max_length=40)
+    rank_end_semester: str | None = Field(default=None, min_length=1, max_length=40)
 
 
 class CurriculumQuery(BaseModel):
