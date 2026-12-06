@@ -55,19 +55,19 @@
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **24 项工具**，划分为 `academic`、`campus`、`ecard`、`mail` 四个模块，支持按需加载和只读隔离。
+服务端共提供 **35 项工具**，划分为 `academic`、`campus`、`ecard`、`mail` 四个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
-| **`academic`** | 16 | 日程与待办汇总、周课表、个人考试与公开排考、教务通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务公开通知列表无需登录） | 全部只读 |
-| **`campus`** | 4 | 在线课表空教室、图书馆空座查询、图书馆座位预约、食堂实时人数与容量 | 空教室需校园网或 WebVPN；图书馆需 UIS 会话 | 3 只读 + 1 写入（预约需二次确认） |
-| **`ecard`** | 1 | 复旦校园一卡通消费、充值与退款流水查询（默认近 30 天，支持日期筛选与分页） | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 只读 |
+| **`academic`** | 20 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
+| **`campus`** | 9 | 在线课表空教室、图书馆实时在馆人数/空座/预约、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、通用 eHall 应用检索与校内页面只读查看 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 8 只读 + 1 写入（预约需二次确认） |
+| **`ecard`** | 3 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
 
 <details>
-<summary><strong>点击展开全部 24 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 35 项工具明细（含参数与数据源说明）</strong></summary>
 
-### 1. 教务与日程（`academic` 模块 · 10 项）
+### 1. 教务与日程（`academic` 模块 · 14 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
@@ -79,8 +79,12 @@
 | `fudan_jw_selected_courses` | `semester_id`（可选） | 只读 | 当前或指定学期已排课课程与教学班代码 |
 | `fudan_jw_lessons` | `keyword`, `semester_id`, `page`, `size` | 只读 | 本科全校开课查询（教学班 ID、教师、学分、限选/已选人数、考核方式、授课语言等） |
 | `fudan_jw_syllabus` | `lesson_id` | 只读 | 读取指定教学班的教学大纲与考核方式 |
+| `fudan_jw_grades` | `semester_id`（可选）, `include_rank`（默认 `true`）, `rank_start_semester`, `rank_end_semester` | 只读 | 本科各学期课程成绩、学分、绩点、加权 GPA，以及官方实时 GPA、院系排名、专业排名与学期区间排名 |
+| `fudan_jw_curriculum` | 无 | 只读 | 个人本科培养方案完成情况（各模块应修/已修/尚需学分及修读明细） |
 | `fudan_jw_notices` | `keyword`, `since`, `limit`, `pages`（最多 5 页） | 只读 | 教务处公开通知列表（**无需登录**），返回标题、日期与原文链接 |
 | `fudan_jw_notice_detail` | `url` | 只读 | 教务通知正文与同站附件链接（部分正文需 UIS 登录） |
+| `fudan_school_notices` | `source`（可选）, `keyword`, `limit` | 只读 | 免登录查全校 42 个部门与院系官网通知（含未来信息创新学院、研究生院、总务处等）；留空返回全部支持来源 |
+| `fudan_school_notice_detail` | `url` | 只读 | 免登录读取任意复旦官网通知正文、发布日期与附件链接 |
 
 ### 2. eLearning / Canvas（`academic` 模块 · 6 项）
 
@@ -93,20 +97,27 @@
 | `fudan_elearning_course_updates` | `course_id`, `since`（默认近 7 天） | 只读 | 合并查询指定课程近期公告与更新的作业 |
 | `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
 
-### 3. 校园空间与生活（`campus` 模块 · 4 项）
+### 3. 校园空间与生活（`campus` 模块 · 9 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
 | `fudan_classroom_availability` | `day`, `building`, `room`, `start_period`/`end_period` 或 `start_time`/`end_time` | 只读 | 复旦内网「在线课表」，列出无排课、已排课及状态未知教室 |
+| `fudan_library_occupancy` | `keyword`（可选） | 只读 | 复旦各图书馆当前实时在馆人数、剩余可进人数与开放时间（**无需登录**） |
 | `fudan_library_seats` | `day`, `area_id`, `library_name`, `start_time`, `end_time`, `limit` | 只读 | 图书馆空间预约系统，支持分步查馆区、时段与空座 |
 | `fudan_library_book_seat` | `day`, `area_id`, `start_time`, `end_time`, `seat`, `confirm` | **写入** | 提交图书馆普通座位预约；必须传 `confirm=true` 才真实提交 |
 | `fudan_canteen_crowd` | `campus`（`邯郸`/`枫林`/`江湾`/`张江`） | 只读 | 复旦「食堂情况」实时就餐人数、容量与占用比例 |
+| `fudan_dorm_electricity` | `records_limit`（默认 10）, `recharge_limit`（默认 10） | 只读 | 复旦宿舍当前剩余电量（度）、已用与总电量，及近期每日用电与电费充值历史 |
+| `fudan_bus_schedule` | `from_campus`, `to_campus`, `holiday`, `after_time` | 只读 | 复旦校区间校车时刻表（`zlapp.fudan.edu.cn`，默认按今天是否周末自动选择） |
+| `fudan_ehall_apps` | `keyword`, `category`, `limit` | 只读 | 搜索复旦 eHall 网上办事服务大厅服务与应用入口 |
+| `fudan_ehall_read` | `url`, `webvpn`, `wait_seconds`, `max_chars` | 只读 | 通用只读查看任意复旦校内页面（`*.fudan.edu.cn`），提取正文、表格与只读 JSON |
 
-### 4. 校园一卡通（`ecard` 模块 · 1 项）
+### 4. 校园一卡通（`ecard` 模块 · 3 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
+| `fudan_ecard_balance` | 无 | 只读 | 复旦校园一卡通实时余额、卡状态、可用校区与有效期（`my.fudan.edu.cn`） |
 | `fudan_ecard_transactions` | `start_day`, `end_day`, `page`（默认 1）, `pages`（默认 3，上限 10） | 只读 | 复旦校园一卡通「消费查询」，返回北京时间、交易类型、商户、人民币金额与收支方向；默认查近 30 个自然日，支持 `next_page` 续查（详见 [deploy/ecard.md](deploy/ecard.md)） |
+| `fudan_ecard_summary` | `start_day`, `end_day`, `group_by`, `top_merchants` | 只读 | 按月或按日统计校园卡总支出、总充值、退款与常消费商户排行（默认近 90 天） |
 
 ### 5. 学生云邮箱（`mail` 模块 · 3 项）
 
