@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 # Fudan Campus MCP · 复旦校园 MCP
 

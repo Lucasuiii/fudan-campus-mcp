@@ -1,4 +1,4 @@
-﻿# 体育场馆模块（booking.fudan.edu.cn）
+# 体育场馆模块（booking.fudan.edu.cn）
 
 ## 站点结构
 
