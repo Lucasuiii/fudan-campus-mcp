@@ -130,12 +130,12 @@ async def collect_pages(context, token, start, end, deadline):
     return rows, total, total, None, None
 
 
-async def read(context, root, request):
+async def read(context, root, request, *, api_only=False):
     try:
         start, end = ecard.range_for(request, datetime.now(p.TZ).date(), default_days=DEFAULT_DAYS)
         deadline = asyncio.get_running_loop().time() + TIME_LIMIT_SECONDS
         async with asyncio.timeout_at(deadline):
-            token = await ecard.get_csrf(context, root)
+            token = await (ecard.get_csrf(context, root, api_only=True) if api_only else ecard.get_csrf(context, root))
         rows, pages_read, total_pages, next_page, error = await collect_pages(context, token, start, end, deadline)
         totals, periods, merchants = summarize(rows, request.group_by, request.top_merchants)
         if error is None:

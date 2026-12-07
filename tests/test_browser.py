@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -65,3 +66,32 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
                 pass
         self.assertNotIn("--no-proxy-server", launch.await_args.kwargs["args"])
         context.add_cookies.assert_awaited_once_with([missing])
+
+    async def test_idle_browser_pool_reuses_and_reclaims_after_idle(self):
+        (self.root / "chromium").mkdir()
+        contexts = [
+            SimpleNamespace(add_cookies=AsyncMock(), cookies=AsyncMock(return_value=[]),
+                            close=AsyncMock(), set_extra_http_headers=AsyncMock()),
+            SimpleNamespace(add_cookies=AsyncMock(), cookies=AsyncMock(return_value=[]),
+                            close=AsyncMock(), set_extra_http_headers=AsyncMock()),
+        ]
+        launch = AsyncMock(side_effect=contexts)
+        playwright = AsyncMock()
+        playwright.__aenter__.return_value = SimpleNamespace(
+            chromium=SimpleNamespace(launch_persistent_context=launch)
+        )
+        with patch.object(browser, "async_playwright", return_value=playwright), patch.object(
+            browser, "prepare_browser", return_value=self.root
+        ):
+            async with browser.idle_browser_pool(idle_seconds=0.05):
+                async with browser.browser(self.root, extra_args=("--a",), user_agent="UA", reusable=True) as first:
+                    self.assertIs(first, contexts[0])
+                async with browser.browser(self.root, extra_args=("--a",), user_agent="UA", reusable=True) as second:
+                    self.assertIs(second, contexts[0])
+                self.assertEqual(launch.await_count, 1)
+                await asyncio.sleep(0.1)
+                contexts[0].close.assert_awaited_once()
+                async with browser.browser(self.root, extra_args=("--a",), user_agent="UA", reusable=True) as third:
+                    self.assertIs(third, contexts[1])
+                self.assertEqual(launch.await_count, 2)
+            contexts[1].close.assert_awaited_once()

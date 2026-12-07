@@ -656,6 +656,11 @@ def forum_credentials():
     return input("旦挞茶楼邮箱：").strip(), getpass.getpass("旦挞茶楼密码：")
 
 
+async def _serve_stdio():
+    async with b.idle_browser_pool():
+        await server.run_stdio_async()
+
+
 def main():
     os.environ.pop("DEBUG", None)
     os.environ.pop("PWDEBUG", None)
@@ -748,7 +753,7 @@ def main():
                     print("已保存到 Mac 钥匙串。")
         else:
             configure_tools(args)
-            server.run(transport="stdio")
+            asyncio.run(_serve_stdio())
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (b.BrowserError, ValueError, OSError, p.SourceError) as error:

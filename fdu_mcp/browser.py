@@ -1,12 +1,14 @@
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager, contextmanager, suppress
-from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 if sys.platform == "win32":
@@ -128,7 +130,10 @@ def clear_browser(root: Path) -> None:
     (root / "library-login.pending").unlink(missing_ok=True)
     (root / "canteen-login.pending").unlink(missing_ok=True)
     (root / "canteen-otp-window.pending").unlink(missing_ok=True)
+    (root / "ecard-session.json").unlink(missing_ok=True)
     (root / "ecard-login.pending").unlink(missing_ok=True)
+    (root / "ehall-apps-cache.json").unlink(missing_ok=True)
+    (root / "ehall-login.pending").unlink(missing_ok=True)
     (root / "notices-login.pending").unlink(missing_ok=True)
     (root / "elearning-session.json").unlink(missing_ok=True)
     (root / "elearning-login.pending").unlink(missing_ok=True)
@@ -212,37 +217,157 @@ def prepare_browser(root: Path) -> Path:
     return profile
 
 
+@dataclass
+class _IdleBrowserPool:
+    idle_seconds: float
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    key: tuple | None = None
+    playwright_cm: object | None = None
+    context: object | None = None
+    timer: asyncio.Task | None = None
+
+    def _cancel_timer(self):
+        if self.timer is not None and not self.timer.done():
+            self.timer.cancel()
+        self.timer = None
+
+    async def close_current(self):
+        self._cancel_timer()
+        context, pcm = self.context, self.playwright_cm
+        self.key = None
+        self.context = None
+        self.playwright_cm = None
+        if context is not None:
+            with suppress(Exception):
+                await context.close()
+        if pcm is not None:
+            with suppress(Exception):
+                await pcm.__aexit__(None, None, None)
+
+    def schedule_reclaim(self):
+        self._cancel_timer()
+        if self.context is None:
+            return
+        loop = asyncio.get_running_loop()
+
+        async def _reclaim():
+            try:
+                await asyncio.sleep(self.idle_seconds)
+                async with self.lock:
+                    await self.close_current()
+            except asyncio.CancelledError:
+                return
+
+        self.timer = loop.create_task(_reclaim())
+
+
+_idle_pool: _IdleBrowserPool | None = None
+
+
+@asynccontextmanager
+async def idle_browser_pool(idle_seconds: float = 120.0):
+    """Keep reusable headless contexts briefly warm inside `serve`, reclaiming after idle."""
+    global _idle_pool
+    pool = _IdleBrowserPool(idle_seconds=idle_seconds)
+    prev = _idle_pool
+    _idle_pool = pool
+    try:
+        yield pool
+    finally:
+        async with pool.lock:
+            await pool.close_current()
+        _idle_pool = prev
+
+
+async def discard_pooled_browser() -> None:
+    pool = _idle_pool
+    if pool is None:
+        return
+    async with pool.lock:
+        await pool.close_current()
+
+
+def _launch_options(profile: Path, *, manual: bool, extra_args: tuple[str, ...], user_agent: str | None) -> dict:
+    args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
+            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *extra_args]
+    options = (
+        {"channel": "chrome"}
+        if sys.platform in {"darwin", "win32"} or Path("/usr/bin/google-chrome").is_file()
+        else {"executable_path": "/usr/bin/chromium"}
+    )
+    return {
+        "user_data_dir": profile,
+        "headless": not manual,
+        "chromium_sandbox": True,
+        "args": args,
+        "service_workers": "block",
+        "accept_downloads": False,
+        "timezone_id": "Asia/Shanghai",
+        "locale": "zh-CN",
+        **options,
+        **({"user_agent": user_agent} if user_agent else {}),
+    }
+
+
+async def _prepare_context(context, root: Path, *, manual: bool) -> None:
+    saved_cookies = _take_win_cookies(root)
+    if saved_cookies:
+        with suppress(BrowserError, ValueError):
+            present = {_cookie_key(cookie) for cookie in await context.cookies()}
+            missing = [cookie for cookie in saved_cookies if _cookie_key(cookie) not in present]
+            if missing:
+                await context.add_cookies(missing)
+    if not manual:
+        # Revalidate query pages without routing every resource through Python.
+        await context.set_extra_http_headers({"Cache-Control": "no-cache", "Pragma": "no-cache"})
+
+
 @asynccontextmanager
 async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ...] = (),
-                  user_agent: str | None = None):
+                  user_agent: str | None = None, reusable: bool = False):
     profile = root / "chromium"
     if not manual and not profile.exists():
         raise login_required()
     profile = prepare_browser(root)
-    args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
-            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *extra_args]
+    pool = _idle_pool
+    if reusable and not manual and pool is not None:
+        key = (str(root), tuple(extra_args), user_agent)
+        async with pool.lock:
+            pool._cancel_timer()
+            if pool.key != key or pool.context is None:
+                await pool.close_current()
+                pcm = async_playwright()
+                playwright = await pcm.__aenter__()
+                try:
+                    kwargs = _launch_options(profile, manual=False, extra_args=extra_args, user_agent=user_agent)
+                    context = await playwright.chromium.launch_persistent_context(**kwargs)
+                    await _prepare_context(context, root, manual=False)
+                except Exception:
+                    with suppress(Exception):
+                        await pcm.__aexit__(None, None, None)
+                    raise
+                pool.key, pool.playwright_cm, pool.context = key, pcm, context
+            failed = False
+            try:
+                yield pool.context
+            except Exception:
+                failed = True
+                raise
+            finally:
+                if sys.platform == "win32" and pool.context is not None:
+                    with suppress(BrowserError, OSError, ValueError):
+                        _save_win_cookies(root, await pool.context.cookies())
+                if failed:
+                    await pool.close_current()
+                else:
+                    pool.schedule_reclaim()
+        return
+
     async with async_playwright() as playwright:
-        options = (
-            {"channel": "chrome"}
-            if sys.platform in {"darwin", "win32"} or Path("/usr/bin/google-chrome").is_file()
-            else {"executable_path": "/usr/bin/chromium"}
-        )
-        context = await playwright.chromium.launch_persistent_context(
-            profile, headless=not manual, chromium_sandbox=True, args=args, service_workers="block",
-            accept_downloads=False, timezone_id="Asia/Shanghai", locale="zh-CN", **options,
-            **({"user_agent": user_agent} if user_agent else {}),
-        )
+        kwargs = _launch_options(profile, manual=manual, extra_args=extra_args, user_agent=user_agent)
+        context = await playwright.chromium.launch_persistent_context(**kwargs)
         try:
-            saved_cookies = _take_win_cookies(root)
-            if saved_cookies:
-                with suppress(BrowserError, ValueError):
-                    present = {_cookie_key(cookie) for cookie in await context.cookies()}
-                    missing = [cookie for cookie in saved_cookies if _cookie_key(cookie) not in present]
-                    if missing:
-                        await context.add_cookies(missing)
-            if not manual:
-                # Revalidate query pages without routing every resource through Python.
-                await context.set_extra_http_headers({"Cache-Control": "no-cache", "Pragma": "no-cache"})
+            await _prepare_context(context, root, manual=manual)
             yield context
         finally:
             if sys.platform == "win32":

@@ -47,7 +47,6 @@ class JwglSessionTest(unittest.IsolatedAsyncioTestCase):
             dispose=AsyncMock(), storage_state=AsyncMock(return_value={"cookies": [valid, unrelated]}),
         )
         new_request = AsyncMock(return_value=api)
-        playwright = scope(SimpleNamespace(request=SimpleNamespace(new_context=new_request)))
         ok = SimpleNamespace(status="ok")
         auth = SimpleNamespace(status="login_required")
         failure = SimpleNamespace(status="request_failed")
@@ -57,7 +56,7 @@ class JwglSessionTest(unittest.IsolatedAsyncioTestCase):
               patch.object(services, "_jwgl_session_key", return_value=("fixture",)),
               patch.object(browser, "browser", launch),
               patch.object(services.jwgl_cas, "establish", AsyncMock(return_value=None)),
-              patch.object(services, "async_playwright", playwright)):
+              patch.object(services.http_session, "new_context", new_request)):
             self.assertIs(await services.read_with_jwgl_session(None, None, reader), ok)
             self.assertIs(await services.read_with_jwgl_session(None, None, reader), ok)
             self.assertIs(await services.read_with_jwgl_session(None, None, reader), failure)

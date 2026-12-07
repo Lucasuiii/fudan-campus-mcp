@@ -10,11 +10,13 @@ from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import browser, credentials, live, parsers as p
+from . import browser, credentials, forum_vpn, live, parsers as p
 
 EHALL_HOME = "https://ehall.fudan.edu.cn/"
 EHALL_HOST = "ehall.fudan.edu.cn"
 EHALL_ATTEMPT = "ehall-login.pending"
+CACHE_FILE = "ehall-apps-cache.json"
+CACHE_TTL = 6 * 60 * 60
 NAV_JUNK = re.compile(
     r"^(首页|登录|退出|注销|帮助|更多|返回|全部|上一页|下一页|查看详情|个人中心|消息中心|待办|我的收藏|english|中文)$",
     re.I,
@@ -205,7 +207,8 @@ async def _inspect_catalog(context, root) -> tuple[str, str, list[dict[str, Any]
             if browser.auth_url(page.url):
                 raise browser.login_required()
 
-        await page.wait_for_timeout(4000)
+        with suppress(browser.BrowserError):
+            await page.wait_for_load_state("networkidle", timeout=3500)
         final_url = page.url
         if browser.auth_url(final_url):
             raise browser.login_required()
@@ -220,16 +223,48 @@ async def _inspect_catalog(context, root) -> tuple[str, str, list[dict[str, Any]
             await page.close()
 
 
+class _AppCatalog(BaseModel):
+    fetched_at: float
+    source: str
+    apps: list[EhallApp]
+
+
+def _read_cached_apps(root) -> _AppCatalog | None:
+    try:
+        catalog = _AppCatalog.model_validate_json((root / CACHE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    age = datetime.now(p.TZ).timestamp() - catalog.fetched_at
+    return catalog if catalog.apps and 0 <= age < CACHE_TTL else None
+
+
+def _write_cached_apps(root, source: str, apps: list[EhallApp]) -> None:
+    if not apps:
+        return
+    payload = _AppCatalog(fetched_at=datetime.now(p.TZ).timestamp(), source=source, apps=apps)
+    with suppress(OSError):
+        forum_vpn.save_private_json(root / CACHE_FILE, payload.model_dump(mode="json"))
+
+
 async def read_apps(context, root, request: live.EhallAppsQuery) -> AppsResult:
     try:
-        final_url, html, api_responses = await _inspect_catalog(context, root)
-        all_apps = extract_ehall_apps(html, final_url, api_responses)
+        cached = _read_cached_apps(root)
+        if cached is not None:
+            all_apps = cached.apps
+            source = cached.source
+            fetched_at = datetime.fromtimestamp(cached.fetched_at, p.TZ)
+        else:
+            final_url, html, api_responses = await _inspect_catalog(context, root)
+            all_apps = extract_ehall_apps(html, final_url, api_responses)
+            _write_cached_apps(root, final_url, all_apps)
+            source = final_url
+            fetched_at = datetime.now(p.TZ)
         filtered = filter_ehall_apps(all_apps, request.keyword, request.category, request.limit)
         return AppsResult(
             status="ok" if filtered else "empty",
             message=f"共发现 {len(all_apps)} 个 eHall 应用，返回匹配项 {len(filtered)} 个。" if filtered else "未匹配到符合条件的 eHall 应用。",
-            source=final_url,
-            fetched_at=datetime.now(p.TZ),
+            source=source,
+            fetched_at=fetched_at,
             total=len(all_apps),
             apps=filtered,
         )
@@ -247,6 +282,18 @@ async def query_apps(request: live.EhallAppsQuery) -> AppsResult:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
+            cached = _read_cached_apps(root)
+            if cached is not None:
+                filtered = filter_ehall_apps(cached.apps, request.keyword, request.category, request.limit)
+                return AppsResult(
+                    status="ok" if filtered else "empty",
+                    message=(f"共发现 {len(cached.apps)} 个 eHall 应用，返回匹配项 {len(filtered)} 个。"
+                             if filtered else "未匹配到符合条件的 eHall 应用。"),
+                    source=cached.source,
+                    fetched_at=datetime.fromtimestamp(cached.fetched_at, p.TZ),
+                    total=len(cached.apps),
+                    apps=filtered,
+                )
             async with browser.browser(root) as context:
                 return await read_apps(context, root, request)
     except p.SourceError as error:

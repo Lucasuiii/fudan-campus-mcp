@@ -17,15 +17,11 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         cookies = [{"domain": "webvpn.fudan.edu.cn", "expires": -1}]
         request = AsyncMock()
         request.storage_state.return_value = {"cookies": cookies}
-        playwright = MagicMock()
-        playwright.request.new_context = AsyncMock(return_value=request)
-        connection = MagicMock()
-        connection.__aenter__.return_value = playwright
         with TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.object(forum_vpn.browser, "state_dir", return_value=root), \
                     patch.object(forum_vpn, "saved_vpn_cookies", return_value=cookies), \
-                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn.http_session, "new_context", AsyncMock(return_value=request)), \
                     patch.object(forum_vpn.browser, "browser") as chromium:
                 async def read(context, loaded_root):
                     self.assertIs(context.request, request)
@@ -42,10 +38,6 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
     async def test_trusted_login_redirect_falls_back_to_browser_after_disposing_direct_context(self):
         cookies = [{"domain": "webvpn.fudan.edu.cn", "expires": -1}]
         request = AsyncMock()
-        playwright = MagicMock()
-        playwright.request.new_context = AsyncMock(return_value=request)
-        connection = MagicMock()
-        connection.__aenter__.return_value = playwright
         chrome = AsyncMock()
 
         @asynccontextmanager
@@ -63,7 +55,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with patch.object(forum_vpn.browser, "state_dir", return_value=Path(directory)), \
                     patch.object(forum_vpn, "saved_vpn_cookies", return_value=cookies), \
-                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn.http_session, "new_context", AsyncMock(return_value=request)), \
                     patch.object(forum_vpn, "sign_in_vpn", new_callable=AsyncMock) as sign_in, \
                     patch.object(forum_vpn.browser, "browser", launch):
                 self.assertEqual(await forum_vpn.read_with_session(read), "ok")
@@ -71,9 +63,6 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
                 chrome.add_cookies.assert_awaited_once_with(cookies)
 
     async def test_invalid_snapshot_falls_back_without_injecting_it_into_chromium(self):
-        connection = MagicMock()
-        connection.__aenter__.return_value.request.new_context = AsyncMock(
-            side_effect=forum_vpn.browser.BrowserError("invalid snapshot"))
         chrome = AsyncMock()
         browser = MagicMock()
         browser.__aenter__.return_value = chrome
@@ -82,7 +71,8 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             with patch.object(forum_vpn.browser, "state_dir", return_value=root), \
                     patch.object(forum_vpn, "saved_vpn_cookies", return_value=[{"domain": "webvpn.fudan.edu.cn"}]), \
-                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn.http_session, "new_context",
+                                 AsyncMock(side_effect=forum_vpn.browser.BrowserError("invalid snapshot"))), \
                     patch.object(forum_vpn.browser, "browser", return_value=browser):
                 self.assertEqual(await forum_vpn.read_with_session(read), "ok")
                 read.assert_awaited_once_with(chrome, root)

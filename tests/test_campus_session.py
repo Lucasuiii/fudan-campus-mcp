@@ -81,8 +81,6 @@ class CampusCacheTest(unittest.IsolatedAsyncioTestCase):
 
         cookie = {"domain": "zlapp.fudan.edu.cn", "expires": -1}
         api = SimpleNamespace(dispose=AsyncMock(), storage_state=AsyncMock(return_value={"cookies": [cookie]}))
-        pw = MagicMock()
-        pw.return_value.__aenter__.return_value = SimpleNamespace(request=SimpleNamespace(new_context=AsyncMock(return_value=api)))
         launch = MagicMock()
         launch.return_value.__aenter__.return_value = SimpleNamespace(add_cookies=AsyncMock())
         reader = AsyncMock(side_effect=[campus_session.BrowserNeeded(), SimpleNamespace(status="login_required"),
@@ -94,7 +92,7 @@ class CampusCacheTest(unittest.IsolatedAsyncioTestCase):
             stat = profile.stat()
             session = campus_session.Session((root, stat.st_dev, stat.st_ino), monotonic()+60, [cookie])
             with (patch.object(campus_session, "_session", session),
-                  patch.object(campus_session, "async_playwright", pw),
+                  patch.object(campus_session.http_session, "new_context", AsyncMock(return_value=api)),
                   patch.object(browser, "browser", launch)):
                 failed = await campus_session.read(root, None, reader)
                 self.assertEqual(failed.status, "login_required")

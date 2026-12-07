@@ -59,3 +59,41 @@ class EcardReadTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual((result.status, result.pages_read, result.next_page), ("ok", 2, 4))
                 self.assertEqual(len(result.items), result.pages_read)
+
+    async def test_api_only_get_csrf_authenticates_via_http_without_browser(self):
+        context = type("Ctx", (), {"request": object(), "new_page": AsyncMock()})()
+        with patch.object(ecard.browser, "get_body", AsyncMock(side_effect=[
+            ecard.login_required(), '<meta name="_csrf" content="csrf-123">'
+        ])), patch.object(ecard.canteen_uis, "authenticate_service_http", AsyncMock(return_value=True)) as auth:
+            with TemporaryDirectory() as directory:
+                token = await ecard.get_csrf(context, Path(directory), api_only=True)
+        self.assertEqual(token, "csrf-123")
+        auth.assert_awaited_once()
+        context.new_page.assert_not_called()
+
+    async def test_query_using_seeds_persisted_ecard_session_and_skips_chromium(self):
+        from fdu_mcp import campus_session, http_session
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "chromium").mkdir()
+            (root / ecard.SESSION_FILE).write_text(
+                '{"cookies":[{"name":"JSESSIONID","value":"abc","domain":"ecard.fudan.edu.cn","path":"/","expires":-1}]}',
+                encoding="utf-8",
+            )
+            fake_client = type("Cli", (), {
+                "storage_state": AsyncMock(return_value={"cookies": [
+                    {"name": "JSESSIONID", "value": "abc", "domain": "ecard.fudan.edu.cn", "path": "/", "expires": -1}
+                ]}),
+                "dispose": AsyncMock(),
+            })()
+            expected = ecard.Result(status="empty", message="ok")
+            with patch.object(campus_session, "_session", None), \
+                    patch.object(ecard.browser, "state_dir", return_value=root), \
+                    patch.object(ecard.live, "relay", AsyncMock(return_value=None)), \
+                    patch.object(http_session, "new_context", AsyncMock(return_value=fake_client)), \
+                    patch.object(ecard.browser, "browser") as chromium:
+                reader = AsyncMock(return_value=expected)
+                result = await ecard.query_using(live.EcardQuery(source="ecard"), reader, ecard.Result)
+            self.assertEqual(result.status, "empty")
+            chromium.assert_not_called()
+            campus_session._session = None

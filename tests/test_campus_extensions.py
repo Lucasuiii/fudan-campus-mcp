@@ -123,5 +123,29 @@ class SchoolNoticeRequestTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(urls, ["https://gs.fudan.edu.cn/old"])
 
 
+class EhallCacheTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_ehall_catalog_avoids_chromium(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+        from fdu_mcp import live
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "chromium").mkdir()
+            ehall._write_cached_apps(root, ehall.EHALL_HOME, [
+                ehall.EhallApp(name="体测预约", category="体育", url="https://ehall.fudan.edu.cn/tice"),
+                ehall.EhallApp(name="成绩查询", category="教务", url="https://ehall.fudan.edu.cn/cj"),
+            ])
+            with patch.object(ehall.browser, "state_dir", return_value=root), \
+                    patch.object(ehall.live, "relay", AsyncMock(return_value=None)), \
+                    patch.object(ehall.browser, "browser") as chromium:
+                result = await ehall.query_apps(live.EhallAppsQuery(source="ehall_apps", keyword="体测"))
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(len(result.apps), 1)
+            self.assertEqual(result.apps[0].name, "体测预约")
+            chromium.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

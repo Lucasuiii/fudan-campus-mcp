@@ -8,10 +8,8 @@ from time import monotonic, time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright
-
 from . import browser as b
-from . import jwgl_cas, live
+from . import http_session, jwgl_cas, live
 from . import parsers as p
 from . import published_exams
 
@@ -80,22 +78,21 @@ async def _read_jwgl_api(snapshot, root, request, reader):
     cookies = _jwgl_cookies(snapshot.cookies)
     if not cookies:
         return None
-    async with async_playwright() as playwright:
-        try:
-            client = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
-        except b.BrowserError:
+    try:
+        client = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+    except b.BrowserError:
+        return None
+    try:
+        result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
+        if result.status == "login_required":
             return None
-        try:
-            result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
-            if result.status == "login_required":
-                return None
-            if result.status in {"ok", "empty"}:
-                with suppress(b.BrowserError, KeyError, TypeError, ValueError):
-                    state = await client.storage_state()
-                    snapshot.cookies = _jwgl_cookies(state["cookies"])
-            return result
-        finally:
-            await client.dispose()
+        if result.status in {"ok", "empty"}:
+            with suppress(b.BrowserError, KeyError, TypeError, ValueError):
+                state = await client.storage_state()
+                snapshot.cookies = _jwgl_cookies(state["cookies"])
+        return result
+    finally:
+        await client.dispose()
 
 
 async def read_with_jwgl_session(root, request, reader):

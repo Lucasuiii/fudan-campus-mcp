@@ -8,9 +8,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode, urljoin
 
-from playwright.async_api import APIRequestContext, async_playwright
+from playwright.async_api import APIRequestContext
 
-from . import browser, campus_gateway, credentials, webvpn_cas
+from . import browser, campus_gateway, credentials, http_session, webvpn_cas
 from .parsers import SourceError, TZ
 
 # Fixed service paths used by DanXi's WebVPN transport. The VPN session
@@ -270,17 +270,16 @@ class MalformedCookies(BrowserRequired):
 
 
 async def _gateway_request(cookies, load, root):
-    async with async_playwright() as playwright:
-        try:
-            request = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
-        except browser.BrowserError as error:
-            # The browser profile can still contain a usable session
-            # if a previously persisted snapshot is malformed.
-            raise MalformedCookies from error
-        try:
-            return await load(GatewayRequest(request), root)
-        finally:
-            await request.dispose()
+    try:
+        request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+    except browser.BrowserError as error:
+        # The browser profile can still contain a usable session
+        # if a previously persisted snapshot is malformed.
+        raise MalformedCookies from error
+    try:
+        return await load(GatewayRequest(request), root)
+    finally:
+        await request.dispose()
 
 
 async def read_with_session(load):

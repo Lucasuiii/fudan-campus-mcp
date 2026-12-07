@@ -4,11 +4,9 @@ from dataclasses import dataclass, field
 from time import monotonic, time
 from types import SimpleNamespace
 
-from playwright.async_api import async_playwright
+from . import browser, http_session
 
-from . import browser
-
-DOMAINS = {"zlapp.fudan.edu.cn", "my.fudan.edu.cn", "fudan.edu.cn"}
+DOMAINS = {"zlapp.fudan.edu.cn", "my.fudan.edu.cn", "ecard.fudan.edu.cn", "fudan.edu.cn"}
 SESSION_TTL = 15 * 60
 
 
@@ -41,28 +39,27 @@ async def read(root, request, reader, *, start_direct=False):
     if saved and saved.key == key and monotonic() < saved.deadline:
         cookies = _cookies(saved.cookies)
     if cookies or start_direct:
-        async with async_playwright() as playwright:
+        try:
+            client = await http_session.new_context(
+                storage_state={"cookies": cookies, "origins": []}, user_agent="Mozilla/5.0",
+            )
+        except browser.BrowserError:
+            client = None
+        if client is not None:
             try:
-                client = await playwright.request.new_context(
-                    storage_state={"cookies": cookies, "origins": []}, user_agent="Mozilla/5.0",
-                )
-            except browser.BrowserError:
-                client = None
-            if client is not None:
-                try:
-                    result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
-                except BrowserNeeded:
-                    pass
-                else:
-                    if result.status in {"ok", "empty", "partial"}:
-                        with suppress(browser.BrowserError, KeyError, TypeError, ValueError):
-                            updated = _cookies((await client.storage_state())["cookies"])
-                            if updated:
-                                deadline = saved.deadline if cookies else monotonic() + SESSION_TTL
-                                _session = Session(key, deadline, updated)
-                    return result
-                finally:
-                    await client.dispose()
+                result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
+            except BrowserNeeded:
+                pass
+            else:
+                if result.status in {"ok", "empty", "partial"}:
+                    with suppress(browser.BrowserError, KeyError, TypeError, ValueError):
+                        updated = _cookies((await client.storage_state())["cookies"])
+                        if updated:
+                            deadline = saved.deadline if cookies else monotonic() + SESSION_TTL
+                            _session = Session(key, deadline, updated)
+                return result
+            finally:
+                await client.dispose()
 
     if not cookies:
         _session = None

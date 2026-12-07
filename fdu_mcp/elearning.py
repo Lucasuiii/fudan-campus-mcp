@@ -8,10 +8,9 @@ from typing import Literal
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
-from . import browser, credentials, live
+from . import browser, credentials, http_session, live
 from .forum_vpn import save_private_json
 from .parsers import SourceError, SourceReport, Status, TZ, changed
 
@@ -396,17 +395,16 @@ async def query(operation):
                 path = root / SESSION_FILE
                 if path.exists():
                     try:
-                        async with async_playwright() as playwright:
-                            snapshot = json.loads(path.read_text(encoding="utf-8"))
-                            state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
-                            request = await playwright.request.new_context(storage_state=state)
-                            try:
-                                result = await read(request, operation)
-                                state = await request.storage_state()
-                                save_private_json(path, {"cookies": canvas_cookies(state["cookies"]), "origins": []})
-                                return result
-                            finally:
-                                await request.dispose()
+                        snapshot = json.loads(path.read_text(encoding="utf-8"))
+                        state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
+                        request = await http_session.new_context(storage_state=state)
+                        try:
+                            result = await read(request, operation)
+                            state = await request.storage_state()
+                            save_private_json(path, {"cookies": canvas_cookies(state["cookies"]), "origins": []})
+                            return result
+                        finally:
+                            await request.dispose()
                     except SourceError as error:
                         if error.status != "login_required":
                             raise

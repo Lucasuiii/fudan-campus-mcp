@@ -33,16 +33,24 @@ def login_required(message="请在专用浏览器完成复旦食堂的 UIS 登�
     return parsers.SourceError("login_required", message)
 
 
-def login_context(url):
+def login_context(url, *, entity_id: str | None = CANTEEN_ORIGIN, host: str | None = None):
     parts = urlsplit(url)
     route, _, fragment_query = parts.fragment.partition("?")
     if not credentials.uis_sign_in(url) or parts.path not in ("/ac", "/ac/") or route != "/index":
         return None
     fields = parse_qs("&".join((parts.query, fragment_query)))
     contexts = fields.get("lck", [])
-    if fields.get("entityId") != [CANTEEN_ORIGIN] or len(contexts) != 1 or len(contexts[0]) > 4096:
+    raw_entities = fields.get("entityId", [])
+    if len(raw_entities) != 1 or len(contexts) != 1 or len(contexts[0]) > 4096:
         return None
-    return {"lck": contexts[0], "entityId": CANTEEN_ORIGIN}
+    raw_entity = raw_entities[0]
+    if entity_id is not None and raw_entity != entity_id:
+        return None
+    if host is not None:
+        entity_parts = urlsplit(raw_entity)
+        if entity_parts.scheme != "https" or entity_parts.netloc != host:
+            return None
+    return {"lck": contexts[0], "entityId": raw_entity}
 
 
 def enrolled_credentials(root):
@@ -98,13 +106,31 @@ def requires_human(data):
     return any(data.get(field) in (True, 1, "1", "true") for field in HUMAN_CHECK_FIELDS)
 
 
-def callback_url(document):
-    for candidate in CALLBACK.findall(html.unescape(document)):
+def callback_url(document, *, host: str | None = None):
+    if host is None:
+        for candidate in CALLBACK.findall(html.unescape(document)):
+            parts = urlsplit(candidate)
+            if (urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")) == CANTEEN_URL
+                    and len(parse_qs(parts.query).get("ticket", [])) == 1):
+                return candidate
+        raise parsers.changed("复旦 UIS 没有返回食堂的官方回跳地址。")
+    pattern = re.compile(rf'''https://{re.escape(host)}/[^\s"'<>]+''')
+    for candidate in pattern.findall(html.unescape(document)):
         parts = urlsplit(candidate)
-        if (urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")) == CANTEEN_URL
-                and len(parse_qs(parts.query).get("ticket", [])) == 1):
+        if parts.scheme == "https" and parts.netloc == host and len(parse_qs(parts.query).get("ticket", [])) == 1:
             return candidate
-    raise parsers.changed("复旦 UIS 没有返回食堂的官方回跳地址。")
+    raise parsers.changed(f"复旦 UIS 没有返回 {host} 的官方回跳地址。")
+
+
+def _password_enrollment(root):
+    raw = credentials.read_credential(root)
+    if raw is None:
+        return None
+    try:
+        account = credentials.Credential(**json.loads(raw))
+    except (ValueError, TypeError):
+        return None
+    return (account, None)
 
 
 async def authenticate(page, root, attempt_file, enrollment):
@@ -220,16 +246,22 @@ async def _authenticate(client, info, root, attempt_file, enrollment, before_sub
     return resolve_callback(target)
 
 
-async def authenticate_http(client, root, attempt_file):
-    """Establish the my.fudan session via its official canteen UIS service."""
+async def authenticate_service_http(
+    client, root, attempt_file,
+    *, entry_url: str, target_host: str, allow_password_only: bool = False,
+    resolve_callback=None,
+):
+    """Establish a campus HTTP session via official UIS CAS without launching Chromium."""
     marker = root / attempt_file
     if marker.exists():
         return False
     enrollment = await asyncio.to_thread(enrolled_credentials, root)
+    if enrollment is None and allow_password_only:
+        enrollment = await asyncio.to_thread(_password_enrollment, root)
     if enrollment is None:
         return False
 
-    url = CANTEEN_URL
+    url = entry_url
     for expected in ("/authserver/login", "/idp/authCenter/authenticate", "/ac/"):
         response = await client.get(url, timeout=8000, max_redirects=0)
         try:
@@ -246,11 +278,20 @@ async def authenticate_http(client, root, attempt_file):
         if parts.netloc != "id.fudan.edu.cn" or parts.path != expected:
             return False
 
-    info = login_context(url)
+    info = login_context(
+        url,
+        entity_id=CANTEEN_ORIGIN if entry_url == CANTEEN_URL else None,
+        host=target_host,
+    )
     if info is None:
         return False
+    callback_fn = resolve_callback or (
+        callback_url if entry_url == CANTEEN_URL else (lambda doc: callback_url(doc, host=target_host))
+    )
     try:
-        url = await _authenticate(client, info, root, attempt_file, enrollment)
+        url = await _authenticate(
+            client, info, root, attempt_file, enrollment, resolve_callback=callback_fn,
+        )
     except parsers.SourceError:
         if marker.exists():
             raise
@@ -267,8 +308,16 @@ async def authenticate_http(client, root, attempt_file):
             if not 300 <= response.status < 400 or not location:
                 break
             url = urljoin(url, location)
-            if browser.https_parts(url).netloc != "my.fudan.edu.cn":
+            if browser.https_parts(url).netloc != target_host:
                 break
         finally:
             await response.dispose()
     raise login_required()
+
+
+async def authenticate_http(client, root, attempt_file):
+    """Establish the my.fudan session via its official canteen UIS service."""
+    return await authenticate_service_http(
+        client, root, attempt_file,
+        entry_url=CANTEEN_URL, target_host="my.fudan.edu.cn", resolve_callback=callback_url,
+    )

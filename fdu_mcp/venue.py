@@ -667,11 +667,16 @@ async def query(request: live.VenueQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise login_required()
-            async with browser.browser(root, user_agent=CHROME_UA, extra_args=WAF_ARGS) as context:
-                return await read_in_browser(context, root, request)
+            async with browser.browser(root, user_agent=CHROME_UA, extra_args=WAF_ARGS, reusable=True) as context:
+                result = await read_in_browser(context, root, request)
+            if result.status in {"login_required", "request_failed"}:
+                await browser.discard_pooled_browser()
+            return result
     except SourceError as error:
+        await browser.discard_pooled_browser()
         return Result(status=error.status, message=str(error))
     except (BrowserError, OSError, TimeoutError, ValueError):
+        await browser.discard_pooled_browser()
         if request.operation == "book":
             return Result(status="booking_unknown", message="无法确认处理结果。请先检查预约记录。")
         return Result(status="request_failed", message="预约系统连接失败或超时。")

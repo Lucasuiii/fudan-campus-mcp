@@ -1,21 +1,25 @@
 """Read the current user's transactions from Fudan's campus card portal."""
 
+import json
 import re
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from time import monotonic, time
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import browser, credentials, live, parsers as p
+from . import browser, campus_session, canteen_uis, credentials, forum_vpn, live, parsers as p
 
 ORIGIN = "https://ecard.fudan.edu.cn"
+HOST = "ecard.fudan.edu.cn"
 INDEX = ORIGIN + "/epay/consume/index"
 QUERY = ORIGIN + "/epay/consume/query"
 ATTEMPT = "ecard-login.pending"
+SESSION_FILE = "ecard-session.json"
 CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
 PAGES = re.compile(r"\d+\s*/\s*(\d+)\s*页")
 TIMESTAMP = re.compile(r"(\d{4})[.\-/年](\d{1,2})[.\-/月](\d{1,2})日?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -110,7 +114,43 @@ def portal_page(url):
     return parts.scheme == "https" and parts.netloc == "ecard.fudan.edu.cn" and parts.path == "/epay/consume/index"
 
 
-async def get_csrf(context, root):
+def _ecard_cookies(cookies):
+    now = time()
+    return [
+        cookie for cookie in cookies
+        if isinstance(cookie, dict)
+        and str(cookie.get("domain", "")).lstrip(".").lower() == HOST
+        and isinstance(cookie.get("expires", -1), (int, float))
+        and (cookie.get("expires", -1) == -1 or cookie["expires"] > now)
+    ]
+
+
+def _seed_campus_session(root):
+    if campus_session._session is not None:
+        return
+    path = root / SESSION_FILE
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        cookies = _ecard_cookies(saved.get("cookies", []))
+        profile = (root / "chromium").stat()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return
+    if cookies:
+        key = (root, profile.st_dev, profile.st_ino)
+        campus_session._session = campus_session.Session(key, monotonic() + campus_session.SESSION_TTL, cookies)
+
+
+def _persist_ecard_session(root):
+    session = campus_session._session
+    if session is None:
+        return
+    cookies = _ecard_cookies(session.cookies)
+    if cookies:
+        with suppress(OSError):
+            forum_vpn.save_private_json(root / SESSION_FILE, {"cookies": cookies, "origins": []})
+
+
+async def get_csrf(context, root, *, api_only: bool = False):
     try:
         token = csrf_token(await browser.get_body(context, INDEX, INDEX))
     except p.SourceError as error:
@@ -119,6 +159,17 @@ async def get_csrf(context, root):
     else:
         if token:
             return token
+    if api_only:
+        if not await canteen_uis.authenticate_service_http(
+            context.request, root, ATTEMPT,
+            entry_url=INDEX, target_host=HOST, allow_password_only=True,
+        ):
+            raise campus_session.BrowserNeeded()
+        token = csrf_token(await browser.get_body(context, INDEX, INDEX))
+        if not token:
+            raise campus_session.BrowserNeeded()
+        credentials.reset_attempt(root, attempt_file=ATTEMPT)
+        return token
     page = await context.new_page()
     try:
         await browser.navigate(page, INDEX, inspect_auth=False)
@@ -172,10 +223,10 @@ async def fetch_page(context, token, start, end, page):
     return items, total
 
 
-async def read(context, root, request):
+async def read(context, root, request, *, api_only=False):
     try:
         start, end = range_for(request, datetime.now(p.TZ).date())
-        token = await get_csrf(context, root)
+        token = await get_csrf(context, root, api_only=api_only) if api_only else await get_csrf(context, root)
         items = []
         pages_read = 0
         total_pages = None
@@ -226,8 +277,13 @@ async def query_using(request, reader, result_model, *, default_days=30):
         if shared is not None:
             return shared
         with browser.profile_lock() as root:
-            async with browser.browser(root) as context:
-                return await reader(context, root, request)
+            if not (root / "chromium").exists():
+                raise browser.login_required()
+            _seed_campus_session(root)
+            result = await campus_session.read(root, request, reader, start_direct=True)
+            if result.status in {"ok", "empty", "partial"}:
+                _persist_ecard_session(root)
+            return result
     except p.SourceError as error:
         return result_model(status=error.status, message=str(error))
     except (browser.BrowserError, TimeoutError, OSError):

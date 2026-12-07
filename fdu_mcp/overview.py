@@ -8,10 +8,9 @@ from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from typing import Literal
 
-from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
-from . import browser, elearning, live, parsers as p, published_exams, services
+from . import browser, elearning, http_session, live, parsers as p, published_exams, services
 
 ASSIGNMENTS = "复旦 eLearning · 作业截止"
 ASSIGNMENT_BUDGET = 18
@@ -232,22 +231,21 @@ async def saved_assignment_source(root, start, end):
     if not cookies:
         return None
     try:
-        async with async_playwright() as playwright:
-            request = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
-            try:
-                context = SimpleNamespace(request=request)
-                entries, reports = await assignment_source(context, root, start, end, saved_session=True)
-                if reports[0].status == "login_required":
-                    return None
-                if reports[0].status in {"ok", "empty"}:
-                    state = await request.storage_state()
-                    updated = elearning.canvas_cookies(state["cookies"])
-                    if updated:
-                        with suppress(OSError):
-                            elearning.save_private_json(snapshot, {"cookies": updated, "origins": []})
-                return entries, reports
-            finally:
-                await request.dispose()
+        request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+        try:
+            context = SimpleNamespace(request=request)
+            entries, reports = await assignment_source(context, root, start, end, saved_session=True)
+            if reports[0].status == "login_required":
+                return None
+            if reports[0].status in {"ok", "empty"}:
+                state = await request.storage_state()
+                updated = elearning.canvas_cookies(state["cookies"])
+                if updated:
+                    with suppress(OSError):
+                        elearning.save_private_json(snapshot, {"cookies": updated, "origins": []})
+            return entries, reports
+        finally:
+            await request.dispose()
     except (browser.BrowserError, OSError, ValueError):
         return None
 
