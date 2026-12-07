@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from . import browser, electricity, live, parsers as p
+from . import browser, campus_session, electricity, live, parsers as p
 
 BUS_URL = "https://zlapp.fudan.edu.cn/fudanbus/wap/default/lists"
 TIME_RE = re.compile(r"^(\d{1,2})[.:：](\d{2})$")
@@ -104,27 +104,31 @@ def filter_trips(
     return out
 
 
-async def read(context, root, request: live.BusQuery) -> Result:
+async def read(context, root, request: live.BusQuery, *, api_only=False) -> Result:
     try:
         is_holiday = request.holiday
         if is_holiday is None:
             is_holiday = datetime.now(p.TZ).weekday() >= 5
         schedule_type: Literal["workday", "holiday"] = "holiday" if is_holiday else "workday"
 
-        await electricity._ensure_zlapp_session(context, root)
-        resp = await context.request.post(
-            BUS_URL,
-            form={"holiday": "1" if is_holiday else "0"},
-            timeout=12000,
-            max_redirects=0,
-        )
+        async def fetch():
+            response = await context.request.post(
+                BUS_URL, form={"holiday": "1" if is_holiday else "0"},
+                timeout=12000, max_redirects=0,
+            )
+            return await electricity.zlapp_response(response)
+
         try:
-            text = await resp.text()
-            if not electricity._is_zlapp_json(resp.status, text):
-                raise browser.login_required()
-            trips = parse_bus_schedule(text)
-        finally:
-            await resp.dispose()
+            text = await fetch()
+        except campus_session.BrowserNeeded:
+            if api_only:
+                raise
+            await electricity._restore_zlapp_session(context, root)
+            try:
+                text = await fetch()
+            except campus_session.BrowserNeeded:
+                raise browser.login_required() from None
+        trips = parse_bus_schedule(text)
 
         filtered = filter_trips(trips, request.from_campus, request.to_campus, request.after_time)
         return Result(
@@ -151,8 +155,7 @@ async def query(request: live.BusQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
-            async with browser.browser(root) as context:
-                return await read(context, root, request)
+            return await campus_session.read(root, request, read)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):

@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit
 
 from pydantic import BaseModel
 
-from . import browser, canteen, canteen_uis, credentials, live, parsers as p
+from . import browser, campus_session, canteen, canteen_uis, credentials, live, parsers as p
 
 ZLAPP_BASE = "https://zlapp.fudan.edu.cn"
 ZLAPP_SSO = f"{ZLAPP_BASE}/a_fudanzlapp/api/sso/index?sso=1"
@@ -162,15 +162,20 @@ def _is_zlapp_json(status: int, text: str) -> bool:
     return False
 
 
-async def _ensure_zlapp_session(context, root) -> None:
-    response = await context.request.get(ZLAPP_INFO, timeout=12000, max_redirects=0)
+async def zlapp_response(response):
     try:
         text = await response.text()
         if _is_zlapp_json(response.status, text):
-            return
+            return text
+        if 300 <= response.status < 400 or response.status == 401 or browser.auth_html(text):
+            raise campus_session.BrowserNeeded()
+        browser.check_status(response.url, response.status)
+        raise p.changed("校区服务接口没有返回预期的数据。")
     finally:
         await response.dispose()
 
+
+async def _restore_zlapp_session(context, root):
     page = await context.new_page()
     try:
         cas_url = "https://id.fudan.edu.cn/idp/authCenter/authenticate?" + urlencode({"service": ZLAPP_SSO})
@@ -184,9 +189,10 @@ async def _ensure_zlapp_session(context, root) -> None:
             if parts.hostname == "zlapp.fudan.edu.cn" and "/uc/wap/login" not in parts.path:
                 probe = await context.request.get(ZLAPP_INFO, timeout=10000, max_redirects=0)
                 try:
-                    if _is_zlapp_json(probe.status, await probe.text()):
+                    text = await probe.text()
+                    if _is_zlapp_json(probe.status, text):
                         credentials.reset_attempt(root, attempt_file=ZLAPP_ATTEMPT)
-                        return
+                        return text
                 finally:
                     await probe.dispose()
             if credentials.uis_sign_in(url) and not submitted:
@@ -203,6 +209,16 @@ async def _ensure_zlapp_session(context, root) -> None:
     finally:
         with suppress(browser.BrowserError):
             await page.close()
+
+
+async def zlapp_info(context, root, *, api_only=False):
+    try:
+        response = await context.request.get(ZLAPP_INFO, timeout=12000, max_redirects=0)
+        return await zlapp_response(response)
+    except campus_session.BrowserNeeded:
+        if api_only:
+            raise
+    return await _restore_zlapp_session(context, root)
 
 
 async def ensure_my_fudan_session(context, root) -> None:
@@ -223,7 +239,7 @@ async def ensure_my_fudan_session(context, root) -> None:
     raise p.SourceError(probe.status, probe.message)
 
 
-async def _fetch_my_usage(context, root, limit: int) -> list[UsageRecord]:
+async def _fetch_my_usage(context, root, limit: int, *, api_only=False) -> list[UsageRecord]:
     form = {
         "draw": "1",
         "columns[0][data]": "0", "columns[0][name]": "",
@@ -266,11 +282,13 @@ async def _fetch_my_usage(context, root, limit: int) -> list[UsageRecord]:
     except p.SourceError as error:
         if error.status != "login_required":
             raise
+    if api_only:
+        raise campus_session.BrowserNeeded()
     await ensure_my_fudan_session(context, root)
     return await post_once()
 
 
-async def read(context, root, request: live.ElectricityQuery) -> Result:
+async def read(context, root, request: live.ElectricityQuery, *, api_only=False) -> Result:
     electricity: ElectricityStatus | None = None
     recharges: list[RechargeRecord] | None = None
     usage: list[UsageRecord] | None = None
@@ -279,15 +297,7 @@ async def read(context, root, request: live.ElectricityQuery) -> Result:
 
     # 1. zlapp: surplus kWh + recharge history
     try:
-        await _ensure_zlapp_session(context, root)
-        info_resp = await context.request.get(ZLAPP_INFO, timeout=12000, max_redirects=0)
-        try:
-            info_text = await info_resp.text()
-            if not _is_zlapp_json(info_resp.status, info_text):
-                raise browser.login_required()
-            electricity = parse_zlapp_info(info_text)
-        finally:
-            await info_resp.dispose()
+        electricity = parse_zlapp_info(await zlapp_info(context, root, api_only=api_only))
 
         if request.recharge_limit > 0:
             his_resp = await context.request.get(ZLAPP_HIS, timeout=12000, max_redirects=0)
@@ -307,7 +317,7 @@ async def read(context, root, request: live.ElectricityQuery) -> Result:
     # 2. my.fudan: daily usage records
     if request.records_limit > 0:
         try:
-            usage = await _fetch_my_usage(context, root, request.records_limit)
+            usage = await _fetch_my_usage(context, root, request.records_limit, api_only=api_only)
         except p.SourceError as error:
             if error.status == "login_required":
                 login_errors += 1
@@ -337,8 +347,7 @@ async def query(request: live.ElectricityQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
-            async with browser.browser(root) as context:
-                return await read(context, root, request)
+            return await campus_session.read(root, request, read)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):
