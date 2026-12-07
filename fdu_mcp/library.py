@@ -6,14 +6,16 @@ import stat
 import tempfile
 from contextlib import suppress
 from datetime import date, datetime
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlencode
 
 import httpx
 from pydantic import BaseModel
 
-from . import browser, credentials, live
+from . import browser, credentials, http_session, live
 from .parsers import SourceError, Status, TZ
 
 ORIGIN = "https://libsrs.fudan.edu.cn"
@@ -26,6 +28,8 @@ LOGIN_ATTEMPT = "library-login.pending"
 LIST_PATH = "/reserve/index/list"
 DATE_PATH = "/api/Seat/date"
 SEAT_PATH = "/api/Seat/seat"
+AREA_CACHE_TTL = 60
+AREA_CACHE_LIMIT = 16
 
 
 class Area(BaseModel):
@@ -33,6 +37,9 @@ class Area(BaseModel):
     library: str | None = None
     floor: str | None = None
     room: str
+
+
+_area_cache: dict[tuple[Path, bytes, str], tuple[float, dict[str, Area]]] = {}
 
 
 class Slot(BaseModel):
@@ -300,15 +307,26 @@ async def submit(page, request, slot: Slot) -> Result:
     return Result(status="booking_unknown", message="未能确认提交结果。请先在学校系统查看当前预约，避免重复提交。")
 
 
-async def lookup(client, token, request, *, page=None) -> Result:
-    all_areas = await list_areas(client, token, request.day)
+async def lookup(client, token, request, *, page=None, root=None) -> Result:
+    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and request.seat is None else None
+    cached = _area_cache.get(key) if key is not None else None
+    area = cached[1].get(request.area_id) if cached and cached[0] > monotonic() else None
+    all_areas = []
+    if area is None:
+        all_areas = await list_areas(client, token, request.day)
+        indexed = {item.id: item for item in all_areas}
+        area = indexed.get(request.area_id)
+        if key is not None:
+            _area_cache.pop(key, None)
+            if len(_area_cache) >= AREA_CACHE_LIMIT:
+                _area_cache.pop(next(iter(_area_cache)))
+            _area_cache[key] = (monotonic() + AREA_CACHE_TTL, indexed)
     if request.area_id is None:
         if request.library:
             all_areas = [area for area in all_areas
                          if request.library in (area.library or "") or request.library in area.room]
         return Result(status="ok" if all_areas else "empty", message="图书馆区域列表。",
                       areas=all_areas, fetched_at=datetime.now(TZ))
-    area = next((area for area in all_areas if area.id == request.area_id), None)
     if area is None:
         return Result(status="empty", message="该日期未列出此座位区域。", fetched_at=datetime.now(TZ))
     choices = slots_from(await read_api(client, token, DATE_PATH, {"build_id": area.id}), request.day)
@@ -347,7 +365,7 @@ async def save_from_page(page, root: Path):
     token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
     if token is None:
         raise login_required()
-    async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+    async with http_session.direct_client(scope=("library", root), timeout=10) as client:
         await read_api(client, token, LIST_PATH,
                        {"id": 1, "date": datetime.now(TZ).date().isoformat(), "page": 1, "size": 1})
     save_token(root, token)
@@ -361,8 +379,8 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
         token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
         if token is None:
             raise login_required()
-        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-            result = await lookup(client, token, request, page=page)
+        async with http_session.direct_client(scope=("library", root), timeout=10) as client:
+            result = await lookup(client, token, request, page=page, root=root)
         with suppress(OSError):
             save_token(root, token)
             credentials.reset_attempt(root, attempt_file=LOGIN_ATTEMPT)
@@ -395,9 +413,9 @@ async def query(request: live.LibraryQuery) -> Result:
             return active
         with browser.profile_lock() as root:
             if request.seat is None and (token := load_token(root)):
-                async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                async with http_session.direct_client(scope=("library", root), timeout=10) as client:
                     try:
-                        return await lookup(client, token, request)
+                        return await lookup(client, token, request, root=root)
                     except SourceError as error:
                         if error.status != "login_required":
                             raise

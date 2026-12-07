@@ -14,7 +14,7 @@ from pydantic import Field, StrictBool, StrictInt
 from . import browser as b
 from . import academic, bus, canteen, classrooms, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
 from . import forum, forum_vpn, library, venue
-from . import live, overview
+from . import http_session, live, overview
 from . import parsers as p
 from .services import query, read_from_browser
 
@@ -657,7 +657,7 @@ def forum_credentials():
 
 
 async def _serve_stdio():
-    async with b.idle_browser_pool():
+    async with b.idle_browser_pool(), http_session.connection_pools():
         await server.run_stdio_async()
 
 

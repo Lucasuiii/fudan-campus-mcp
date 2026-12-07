@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 import httpx
 
@@ -7,6 +7,30 @@ from fdu_mcp import browser, http_session
 
 
 class HttpSessionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_transport_reuse_shares_no_cookies_and_closes_at_shutdown(self):
+        cookies = []
+        closed = []
+
+        def handle(request):
+            cookies.append(request.headers.get("cookie"))
+            return httpx.Response(200, headers={"Set-Cookie": "sid=private; Path=/"})
+
+        class Transport(httpx.MockTransport):
+            async def aclose(self):
+                closed.append(self)
+                await super().aclose()
+
+        transport = Transport(handle)
+        with patch.object(httpx, "AsyncHTTPTransport", return_value=transport) as factory:
+            async with http_session.connection_pools():
+                for _ in range(2):
+                    async with http_session.direct_client(scope=("test", "profile")) as client:
+                        await client.get("https://example.com")
+                self.assertEqual(closed, [])
+        factory.assert_called_once()
+        self.assertEqual(cookies, [None, None])
+        self.assertEqual(closed, [transport])
+
     async def test_cookie_roundtrip_and_form_vs_json_requests(self):
         seen = []
 

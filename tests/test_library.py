@@ -35,12 +35,19 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             paths.append(request.url.path)
             return httpx.Response(200, json=responses[request.url.path])
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            result = await library.lookup(client, "fixture", live.LibraryQuery(
-                source="library", day=DAY, area_id="101", start_time="09:00", end_time="12:00",
-            ))
-        self.assertEqual(paths, [library.LIST_PATH, library.DATE_PATH, library.SEAT_PATH])
+        operation = live.LibraryQuery(
+            source="library", day=DAY, area_id="101", start_time="09:00", end_time="12:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+                result = await library.lookup(client, "fixture", operation, root=root)
+                responses[library.SEAT_PATH]["data"][0]["status"] = 0
+                refreshed = await library.lookup(client, "fixture", operation, root=root)
+        self.assertEqual(paths, [library.LIST_PATH, library.DATE_PATH, library.SEAT_PATH,
+                                 library.DATE_PATH, library.SEAT_PATH])
         self.assertEqual((result.status, result.available_count, result.available_seats), ("ok", 1, ["001"]))
+        self.assertEqual((refreshed.status, refreshed.available_count), ("empty", 0))
 
     async def test_expired_session_is_not_empty(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(

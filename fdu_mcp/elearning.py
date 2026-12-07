@@ -131,6 +131,37 @@ async def rows(request, path, params):
     raise SourceError("request_failed", "eLearning 查询超过可读取的分页数。")
 
 
+async def calendar_assignment_courses(request, course_ids, start, end):
+    """Use the current user's calendar to find courses with dated assignments."""
+    found = set()
+    # Canvas accepts at most ten contexts. Pad date-only filters for the
+    # site's calendar timezone and apply the Beijing date filter locally.
+    for offset in range(0, len(course_ids), 10):
+        batch = set(course_ids[offset:offset + 10])
+        params = [
+            ("type", "assignment"),
+            ("start_date", (start - timedelta(days=1)).isoformat()),
+            ("end_date", (end + timedelta(days=1)).isoformat()),
+            ("excludes[]", "description"),
+            *[("context_codes[]", f"course_{course}") for course in sorted(batch)],
+        ]
+        for event in await rows(request, "/api/v1/calendar_events", params):
+            assignment = event.get("assignment")
+            if not isinstance(assignment, dict):
+                raise changed("eLearning 日历未返回预期的作业。")
+            course = str(assignment.get("course_id", ""))
+            if (course not in batch or event.get("context_code") != f"course_{course}"
+                    or not IDENTIFIER.fullmatch(str(assignment.get("id", "")))):
+                raise changed("eLearning 日历返回了异常的作业编号。")
+            due = timestamp(assignment.get("due_at"))
+            displayed = timestamp(event.get("start_at"))
+            if due is None or displayed is None or due != displayed:
+                raise changed("eLearning 日历与作业的截止时间不一致。")
+            if start <= due.date() <= end:
+                found.add(course)
+    return found
+
+
 def timestamp(value):
     if value is None:
         return None
@@ -397,7 +428,7 @@ async def query(operation):
                     try:
                         snapshot = json.loads(path.read_text(encoding="utf-8"))
                         state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
-                        request = await http_session.new_context(storage_state=state)
+                        request = await http_session.new_context(storage_state=state, scope=("elearning", root))
                         try:
                             result = await read(request, operation)
                             state = await request.storage_state()

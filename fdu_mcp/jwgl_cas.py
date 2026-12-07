@@ -12,7 +12,7 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from . import browser, credentials, parsers
+from . import browser, credentials, http_session, parsers
 from .canteen_uis import requires_human
 
 UIS = "https://id.fudan.edu.cn"
@@ -80,13 +80,13 @@ def _ticket(response):
     raise parsers.changed("复旦 UIS 未返回教务系统的官方回跳。")
 
 
-def new_client(cookies=()):
+def new_client(cookies=(), *, scope=None):
     jar = httpx.Cookies()
     for cookie in cookies:
         if not cookie.is_expired():
             jar.jar.set_cookie(copy(cookie))
-    return httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=6, cookies=jar,
-                             headers={"User-Agent": "Mozilla/5.0"})
+    return http_session.direct_client(scope=scope, follow_redirects=False, timeout=6, cookies=jar,
+                                      headers={"User-Agent": "Mozilla/5.0"})
 
 
 def school_cookies(client):

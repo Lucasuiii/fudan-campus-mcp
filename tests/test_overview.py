@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from fdu_mcp import overview, parsers as p
+from fdu_mcp import elearning, overview, parsers as p
 from fdu_mcp.live import OverviewQuery
 
 
@@ -82,6 +82,30 @@ class OverviewTest(unittest.TestCase):
 
 
 class DeadlineTest(unittest.IsolatedAsyncioTestCase):
+    async def test_calendar_selects_courses_and_preserves_authoritative_submissions(self):
+        today = date(2042, 9, 10)
+        courses = SimpleNamespace(items=[
+            SimpleNamespace(course_id=str(number), title=f"示例{number}", course_code=None)
+            for number in range(1, 4)
+        ])
+        rows = SimpleNamespace(items=[SimpleNamespace(
+            title="已交作业", due_at=datetime(2042, 9, 10, 22, tzinfo=p.TZ),
+            url=None, submission_status="submitted",
+        )])
+        context = SimpleNamespace(request=object())
+        for calendar_result, expected in (({"2"}, ["2"]), (p.changed("Unexpected calendar"), ["1", "2", "3"])):
+            calendar = (AsyncMock(side_effect=calendar_result) if isinstance(calendar_result, Exception)
+                        else AsyncMock(return_value=calendar_result))
+            with (TemporaryDirectory() as directory,
+                  patch.object(elearning, "read", AsyncMock(side_effect=[courses, *[rows] * len(expected)])) as read,
+                  patch.object(elearning, "calendar_assignment_courses", calendar)):
+                entries, failures = await overview.deadlines(
+                    context, Path(directory), today, today, saved_session=True,
+                )
+            self.assertEqual([call.args[1].course_id for call in read.await_args_list[1:]], expected)
+            self.assertEqual([item.submission_status for item in entries], ["submitted"] * len(expected))
+            self.assertEqual(failures, [])
+
     async def test_saved_session_miss_waits_for_academic_browser_to_finish(self):
         finished = asyncio.Event()
 

@@ -14,6 +14,7 @@ from . import browser, elearning, http_session, live, parsers as p, published_ex
 
 ASSIGNMENTS = "复旦 eLearning · 作业截止"
 ASSIGNMENT_BUDGET = 18
+CALENDAR_BUDGET = 2.5
 OVERDUE_DAYS = 30
 FAILURES = (p.SourceError, browser.BrowserError, OSError, ValueError, TimeoutError)
 
@@ -120,6 +121,18 @@ async def deadlines(context, root, start, end, *, saved_session=False):
         else:
             courses = await elearning.in_browser(context, root, operation)
 
+    selected = courses.items or []
+    if saved_session and len(selected) >= 3:
+        try:
+            async with asyncio.timeout_at(min(deadline, loop.time() + CALENDAR_BUDGET)):
+                candidates = await elearning.calendar_assignment_courses(
+                    context.request, [course.course_id for course in selected], start, end,
+                )
+            selected = [course for course in selected if course.course_id in candidates]
+        except FAILURES:
+            # The per-course Assignments API also works on sites without the calendar API.
+            pass
+
     limit = asyncio.Semaphore(4)
 
     async def course_deadlines(course):
@@ -136,7 +149,7 @@ async def deadlines(context, root, start, end, *, saved_session=False):
             except FAILURES as error:
                 return [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
 
-    tasks = {asyncio.create_task(course_deadlines(course)): course for course in courses.items or []}
+    tasks = {asyncio.create_task(course_deadlines(course)): course for course in selected}
     if not tasks:
         return [], []
     try:
@@ -231,7 +244,9 @@ async def saved_assignment_source(root, start, end):
     if not cookies:
         return None
     try:
-        request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+        request = await http_session.new_context(
+            storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root),
+        )
         try:
             context = SimpleNamespace(request=request)
             entries, reports = await assignment_source(context, root, start, end, saved_session=True)

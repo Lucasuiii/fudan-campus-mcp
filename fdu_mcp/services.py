@@ -73,13 +73,15 @@ async def _read_portal_http(client, snapshot, root, request, reader):
 
 async def _read_jwgl_api(snapshot, root, request, reader):
     if snapshot.http_cookies is not None:
-        async with jwgl_cas.new_client(snapshot.http_cookies) as client:
+        async with jwgl_cas.new_client(snapshot.http_cookies, scope=("jwgl", root)) as client:
             return await _read_portal_http(client, snapshot, root, request, reader)
     cookies = _jwgl_cookies(snapshot.cookies)
     if not cookies:
         return None
     try:
-        client = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+        client = await http_session.new_context(
+            storage_state={"cookies": cookies, "origins": []}, scope=("jwgl", root),
+        )
     except b.BrowserError:
         return None
     try:
