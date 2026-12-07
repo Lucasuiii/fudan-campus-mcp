@@ -236,8 +236,8 @@ async def browser(root: Path, *, manual: bool = False):
                     if missing:
                         await context.add_cookies(missing)
             if not manual:
-                # Disables browser HTTP caching for queries. The API requests also send no-cache.
-                await context.route("**/*", lambda route: route.continue_())
+                # Revalidate query pages without routing every resource through Python.
+                await context.set_extra_http_headers({"Cache-Control": "no-cache", "Pragma": "no-cache"})
             yield context
         finally:
             if sys.platform == "win32":

@@ -306,7 +306,7 @@ async def ensure_my_fudan_session(context, root, *, api_only=False):
         raise p.SourceError(probe.status, probe.message)
 
 
-async def _fetch_my_usage(context, root, limit: int, *, api_only=False) -> list[UsageRecord]:
+async def _request_my_usage(context, limit: int) -> list[UsageRecord]:
     form = {
         "draw": "1",
         "columns[0][data]": "0", "columns[0][name]": "",
@@ -324,38 +324,57 @@ async def _fetch_my_usage(context, root, limit: int, *, api_only=False) -> list[
         "search[regex]": "false",
     }
 
-    async def post_once():
-        resp = await context.request.post(
-            MY_ELECTRICITY,
-            form=form,
-            timeout=12000,
-            max_redirects=0,
-            headers={"Referer": "https://my.fudan.edu.cn/", "X-Requested-With": "XMLHttpRequest"},
-        )
-        try:
-            if 300 <= resp.status < 400 or resp.status == 401:
-                raise canteen_uis.login_required()
-            if not 200 <= resp.status < 300:
-                raise p.SourceError("request_failed", f"my.fudan 用电记录返回 HTTP {resp.status}。")
-            text = await resp.text()
-            if text.lstrip().startswith("<") and browser.auth_html(text):
-                raise canteen_uis.login_required()
-            return parse_my_usage(text, limit)
-        finally:
-            await resp.dispose()
-
+    resp = await context.request.post(
+        MY_ELECTRICITY,
+        form=form,
+        timeout=12000,
+        max_redirects=0,
+        headers={"Referer": "https://my.fudan.edu.cn/", "X-Requested-With": "XMLHttpRequest"},
+    )
     try:
-        return await post_once()
+        if 300 <= resp.status < 400 or resp.status == 401:
+            raise canteen_uis.login_required()
+        if not 200 <= resp.status < 300:
+            raise p.SourceError("request_failed", f"my.fudan 用电记录返回 HTTP {resp.status}。")
+        text = await resp.text()
+        if text.lstrip().startswith("<") and browser.auth_html(text):
+            raise canteen_uis.login_required()
+        return parse_my_usage(text, limit)
+    finally:
+        await resp.dispose()
+
+
+async def _fetch_my_usage(context, root, limit: int, *, api_only=False, first_read=None) -> list[UsageRecord]:
+    try:
+        if first_read is not None:
+            return await first_read
+        return await _request_my_usage(context, limit)
     except p.SourceError as error:
         if error.status != "login_required":
             raise
     await ensure_my_fudan_session(context, root, api_only=api_only)
-    result = await post_once()
+    result = await _request_my_usage(context, limit)
     credentials.reset_attempt(root, attempt_file=canteen.ATTEMPT)
     return result
 
 
 async def read(context, root, request: live.ElectricityQuery, *, api_only=False) -> Result:
+    # Overlap only the independent reads. If either session needs renewal,
+    # the normal sequence below still performs the two UIS flows serially.
+    first_read = (
+        asyncio.create_task(_request_my_usage(context, request.records_limit))
+        if api_only and request.records_limit > 0 else None
+    )
+    try:
+        return await _read_sources(context, root, request, api_only=api_only, first_read=first_read)
+    finally:
+        if first_read is not None:
+            if not first_read.done():
+                first_read.cancel()
+            await asyncio.gather(first_read, return_exceptions=True)
+
+
+async def _read_sources(context, root, request, *, api_only, first_read):
     electricity: ElectricityStatus | None = None
     recharges: list[RechargeRecord] | None = None
     usage: list[UsageRecord] | None = None
@@ -384,7 +403,9 @@ async def read(context, root, request: live.ElectricityQuery, *, api_only=False)
     # 2. my.fudan: daily usage records
     if request.records_limit > 0:
         try:
-            usage = await _fetch_my_usage(context, root, request.records_limit, api_only=api_only)
+            usage = await _fetch_my_usage(
+                context, root, request.records_limit, api_only=api_only, first_read=first_read,
+            )
         except p.SourceError as error:
             if error.status == "login_required":
                 login_errors += 1

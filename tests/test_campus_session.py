@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -45,6 +46,28 @@ class CampusReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.electricity.surplus_kwh, 18)
         transport.get.assert_awaited_once()
+
+
+    async def test_usage_and_zlapp_reads_overlap_without_reauth(self):
+        usage_started = asyncio.Event()
+
+        async def usage(*_args):
+            usage_started.set()
+            return [electricity.UsageRecord(date="2042-09-08", kwh=2)]
+
+        async def balance(*_args, **_kwargs):
+            await asyncio.wait_for(usage_started.wait(), timeout=1)
+            return json.dumps({"e": 0, "d": {"fj_surplus": "18"}})
+
+        request = live.ElectricityQuery(source="electricity", records_limit=1, recharge_limit=0)
+        with (patch.object(electricity, "_request_my_usage", usage),
+              patch.object(electricity, "zlapp_info", balance),
+              patch.object(electricity, "ensure_my_fudan_session", AsyncMock()) as renew):
+            result = await electricity.read(None, None, request, api_only=True)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.usage_records[0].kwh, 2)
+        self.assertEqual(result.electricity.surplus_kwh, 18)
+        renew.assert_not_awaited()
 
 
 class CampusCacheTest(unittest.IsolatedAsyncioTestCase):
