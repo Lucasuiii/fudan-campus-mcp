@@ -56,18 +56,18 @@
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **37 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
+服务端共提供 **41 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`academic`** | 20 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
-| **`campus`** | 8 | 在线课表空教室、图书馆实时在馆人数/空座/预约、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 7 只读 + 1 写入（预约需二次确认） |
+| **`campus`** | 12 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 3 写入（预约与取消均需二次确认） |
 | **`ecard`** | 3 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
 | **`forum`** | 3 | 旦挞茶楼最新帖（按最近回复排序）、关键词搜索与单洞楼层分页读取 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 全部只读 |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
 
 <details>
-<summary><strong>点击展开全部 37 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 41 项工具明细（含参数与数据源说明）</strong></summary>
 
 ### 1. 教务与日程（`academic` 模块 · 14 项）
 
@@ -99,7 +99,7 @@
 | `fudan_elearning_course_updates` | `course_id`, `since`（默认近 7 天） | 只读 | 合并查询指定课程近期公告与更新的作业 |
 | `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
 
-### 3. 校园空间与生活（`campus` 模块 · 8 项）
+### 3. 校园空间与生活（`campus` 模块 · 12 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
@@ -111,6 +111,10 @@
 | `fudan_dorm_electricity` | `records_limit`（默认 10）, `recharge_limit`（默认 10） | 只读 | 复旦宿舍当前剩余电量（度）、已用与总电量，及近期每日用电与电费充值历史 |
 | `fudan_bus_schedule` | `from_campus`, `to_campus`, `holiday`, `after_time` | 只读 | 复旦校区间校车时刻表（`zlapp.fudan.edu.cn`，默认按今天是否周末自动选择） |
 | `fudan_ehall_apps` | `keyword`, `category`, `limit` | 只读 | 搜索复旦 eHall 网上办事服务大厅服务与应用入口 |
+| `fudan_venue_availability` | `day`, `venue_id`, `venue_name`, `start_time`, `end_time` | 只读 | 体育场馆预约系统（专题 48），分步查场馆、各时段空余场地与可约状态 |
+| `fudan_venue_book` | `day`, `venue_id`, `start_time`, `end_time`, `phone`, `confirm` | **写入** | 提交体育场馆预约；手机号为学校表单必填，必须传 `confirm=true` 才真实提交 |
+| `fudan_venue_my_bookings` | `size` | 只读 | 本人体育场馆预约记录：预约号、场馆、场地、时段、状态与是否可取消 |
+| `fudan_venue_cancel` | `appointment_id`, `confirm` | **写入** | 取消一条体育场馆预约；只取消当前仍可取消的时段，必须传 `confirm=true` |
 
 ### 4. 校园一卡通（`ecard` 模块 · 3 项）
 
@@ -189,8 +193,9 @@ uv run --no-sync python -m fdu_mcp login
 2. **校外使用 WebVPN 访问内网空教室**（可选）：改用 `login --webvpn` 启动登录，**保持专用浏览器窗口不要关闭**，通过 MCP 成功查询一次空教室以保存网关会话。
 3. **图书馆座位查询 / 预约**（可选）：改用 `login --library` 启动，在浏览器进入图书馆空间预约首页后，回到终端输入 `library` 并回车保存会话。
 4. **食堂与校园一卡通**（可选）：若需单独恢复食堂或饭卡会话，可分别使用 `login --canteen`（看到「食堂情况」后输入 `canteen`）或 `login --ecard`（看到一卡通「消费查询」页面即可直接查询）。
-5. **旦挞茶楼（DanXi）**（可选）：若走学校 WebVPN 访问茶楼，先设置环境变量 `FDU_FORUM_CONNECTION=webvpn`；首次登录可在 `login --webvpn` 看到 WebVPN 首页后在终端输入 `forum` 完成登录，或直接使用 `uv run --no-sync python -m fdu_mcp forum-login`。
-6. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
+5. **体育场馆预约**（可选）：改用 `login --venue` 启动，在浏览器完成 UIS 登录并停在体育场馆预约页后，回到终端输入 `venue` 并回车验证，随后可用 `venue-check --day YYYY-MM-DD` 校验。
+6. **旦挞茶楼（DanXi）**（可选）：若走学校 WebVPN 访问茶楼，先设置环境变量 `FDU_FORUM_CONNECTION=webvpn`；首次登录可在 `login --webvpn` 看到 WebVPN 首页后在终端输入 `forum` 完成登录，或直接使用 `uv run --no-sync python -m fdu_mcp forum-login`。
+7. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
 
 > **关于登录保持**：关闭浏览器后，只要学校会话仍有效即可直接查询；若遇到会话过期，且未配置自动重登或触发了验证码 / 二次验证，再次运行 `login` 即可。
 
@@ -198,24 +203,24 @@ uv run --no-sync python -m fdu_mcp login
 
 ### 第 4 步：选择启动方式与权限模式
 
-本项目提供两种启动方式，区别在于是否允许执行**写入操作**（图书馆预约、发送邮件）：
+本项目提供两种启动方式，区别在于是否允许执行**写入操作**（图书馆预约、体育场馆预约/取消、发送邮件）：
 
 | 使用场景 | 启动命令 | 暴露工具数 | 适用情况 |
 | :--- | :--- | :---: | :--- |
 | **只读 · 仅教务与 eLearning** | `./deploy/stdio --module academic` | 20 | **最推荐新手起步**，工具少、上下文占用低 |
-| **只读 · 教务 + 校园空间** | `./deploy/stdio --module academic --module campus` | 27 | 需查空教室、图书馆空座与食堂人流 |
-| **只读 · 默认入口（含茶楼）** | `./deploy/stdio`（未传 `--module`） | 30 | 开放教务 + 校园空间 + 旦挞茶楼全部只读工具 |
+| **只读 · 教务 + 校园空间** | `./deploy/stdio --module academic --module campus` | 29 | 需查空教室、图书馆空座、食堂人流与体育馆可约时段 |
+| **只读 · 默认入口（含茶楼）** | `./deploy/stdio`（未传 `--module`） | 32 | 开放教务 + 校园空间 + 旦挞茶楼全部只读工具 |
 | **只读 · 仅旦挞茶楼** | `./deploy/stdio --module forum` | 3 | 仅使用茶楼最新帖、搜索与读洞 |
-| **只读 · 默认 + 校园一卡通** | `./deploy/stdio --ecard` | 33 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
+| **只读 · 默认 + 校园一卡通** | `./deploy/stdio --ecard` | 35 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
 | **只读 · 仅校园一卡通** | `./deploy/stdio --module ecard` | 3 | 只查饭卡余额、流水与消费汇总 |
-| **只读 · 含邮箱与饭卡** | `./deploy/stdio --student-mail --ecard` | 35 | 开放全部只读工具（不加 `--ecard` 时为 32 项） |
-| **读写 · 含图书馆预约** | `uv run --no-sync python -m fdu_mcp serve` | 31 | 需要 Agent 帮忙预约图书馆座位（仍需 `confirm=true`） |
-| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 37 | 开放全部查询 + 图书馆预约 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 34 项） |
+| **只读 · 含邮箱与饭卡** | `./deploy/stdio --student-mail --ecard` | 37 | 开放全部只读工具（不加 `--ecard` 时为 34 项） |
+| **读写 · 含预约与取消** | `uv run --no-sync python -m fdu_mcp serve` | 35 | 需要 Agent 帮忙预约图书馆座位或预约/取消体育场馆（均需 `confirm=true`） |
+| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 41 | 开放全部查询 + 图书馆/体育馆预约与取消 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 38 项） |
 | **极简 · 仅课表与考试** | `uv run --no-sync python -m fdu_mcp serve --course-only` | 2 | 只保留周课表与考试查询 |
 
 Windows 安装 Google Chrome 后，可在项目目录用 `.\deploy\stdio.cmd` 启动只读 MCP，参数与表中相同。首次登录请使用上面的通用命令。
 
-> **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆预约与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
+> **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆/体育场馆预约取消与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
 
 ---
 
@@ -511,6 +516,50 @@ sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
 
 ---
 
+## 🏟️ 体育场馆模块（booking.fudan.edu.cn）
+
+入口在专题页，不在根路径：
+
+```
+https://booking.fudan.edu.cn/reservation/fe/site/special/special?id=48
+```
+
+站点前面是瑞数（Riversafe）动态防护：不带质询 cookie 的请求一律 **412**，POST 还要求一个由页面质询 JS 现场生成的动态后缀，纯 HTTP 客户端构造不出来。所以本模块不自己拼请求——GET 用页面内 `fetch`，POST 用页面内 `XMLHttpRequest` + `FormData`，动态后缀由页面自己补上，不在 MCP 进程里重算任何签名。
+
+另有两项只对场馆流程生效的浏览器设置，否则瑞数会识别自动化浏览器并下发无效 cookie（表现为接口回 **400** 而不是 412）：
+
+- `--disable-blink-features=AutomationControlled`：去掉 `navigator.webdriver`；
+- UA 里的 `HeadlessChrome` 换成 `Chrome`。
+
+接口表、取消接口与已知状态见 [deploy/venue.md](deploy/venue.md)。
+
+### 首次使用
+
+```sh
+# 打开专用浏览器完成 UIS 登录，停在体育场馆预约页；输入 venue 验证会话，再 done 退出
+uv run --no-sync python -m fdu_mcp login --venue
+
+# 用真实调用校验
+uv run --no-sync python -m fdu_mcp venue-check --day 2026-12-08
+```
+
+### 工具用法
+
+```
+fudan_venue_availability(day="2026-12-08")                              → 场馆列表与 ID
+fudan_venue_availability(day="2026-12-08", venue_name="北区 羽毛球")     → 按名称筛场馆
+fudan_venue_availability(day="2026-12-08", venue_id="938")               → 各时段还有哪几片场地空着
+fudan_venue_availability(day="2026-12-08", venue_id="938",
+                         start_time="19:00", end_time="20:00")           → 该时段是否可约
+fudan_venue_book(day=..., venue_id=..., start_time=..., end_time=...,
+                 phone="13800138000", confirm=true)                      → 真实提交
+fudan_venue_my_bookings(size=10)                                         → 我的预约与可否取消
+fudan_venue_cancel(appointment_id="981155", confirm=true)                → 取消预约
+```
+
+`fudan_venue_book` 在 `confirm=false`、缺手机号或缺时段时直接返回 `invalid_input`，一个请求都不发；手机号是学校预约表单的必填项。`fudan_venue_cancel` 同样要 `confirm=true`，只取消当前仍可取消的时段。提交或取消结果不确定时返回 `booking_unknown` 而不是重试。
+
+---
 ## 🧭 返回状态与缓存机制
 
 所有工具均返回结构化状态码与北京时间抓取时间（`fetched_at`），便于 Agent 准确判断是否需要重试或提示用户：
@@ -538,7 +587,7 @@ sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
 
 - **独立会话沙箱**：浏览器数据存放在专用状态目录（macOS：`~/Library/Application Support/fudan-course-mcp`；Linux：`~/.local/state/fudan-course-mcp`），权限强制 `0700`，已禁用自动填充、密码管理器与云同步，macOS 通过 `./deploy/login-mac` 自动排除 Time Machine 备份。
 - **最小权限原则**：[deploy/stdio](deploy/stdio) 默认启用 `--read-only`，且支持通过 `--module` 隔离不使用的能力。
-- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
+- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）、体育场馆预约与取消（`fudan_venue_book` / `fudan_venue_cancel`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
 - **一键清除本地会话**：
 
   ```sh

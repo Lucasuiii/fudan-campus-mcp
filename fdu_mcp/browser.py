@@ -213,13 +213,14 @@ def prepare_browser(root: Path) -> Path:
 
 
 @asynccontextmanager
-async def browser(root: Path, *, manual: bool = False):
+async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ...] = (),
+                  user_agent: str | None = None):
     profile = root / "chromium"
     if not manual and not profile.exists():
         raise login_required()
     profile = prepare_browser(root)
     args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
-            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3"]
+            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *extra_args]
     async with async_playwright() as playwright:
         options = (
             {"channel": "chrome"}
@@ -229,6 +230,7 @@ async def browser(root: Path, *, manual: bool = False):
         context = await playwright.chromium.launch_persistent_context(
             profile, headless=not manual, chromium_sandbox=True, args=args, service_workers="block",
             accept_downloads=False, timezone_id="Asia/Shanghai", locale="zh-CN", **options,
+            **({"user_agent": user_agent} if user_agent else {}),
         )
         try:
             saved_cookies = _take_win_cookies(root)

@@ -13,7 +13,7 @@ from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
 from . import academic, bus, canteen, classrooms, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
-from . import forum, forum_vpn, library
+from . import forum, forum_vpn, library, venue
 from . import live, overview
 from . import parsers as p
 from .services import query, read_from_browser
@@ -33,6 +33,7 @@ ClassroomPeriod = Annotated[StrictInt, Field(ge=1, le=30)]
 ClassroomClock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 LibraryArea = Annotated[str, Field(pattern=r"^[0-9]{1,16}$")]
 LibraryLimit = Annotated[StrictInt, Field(ge=1, le=100)]
+VenueId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$", description="体育场馆查询返回的场馆 ID 或预约号。")]
 CanvasCourse = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,17}$")]
 MailUID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]
 MailDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description="北京时间的收件日期，格式 YYYY-MM-DD。")]
@@ -344,6 +345,52 @@ async def fudan_library_book_seat(
 
 
 @server.tool(annotations=READ_ONLY)
+async def fudan_venue_availability(
+    day: ClassroomDay, venue_id: VenueId | None = None, venue_name: ForumKeyword | None = None,
+    start_time: ClassroomClock | None = None, end_time: ClassroomClock | None = None,
+) -> venue.Result:
+    """查体育场馆可预约情况。只传日期列出场馆 ID；加场馆 ID 查当天每个时段还有哪几片场地空着；再传起止时刻确认该时段。时刻为北京时间。"""
+    return await venue.query(live.VenueQuery(
+        source="venue", operation="availability", day=day, venue_id=venue_id, venue_name=venue_name,
+        start_time=start_time, end_time=end_time,
+    ))
+
+
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": False, "openWorldHint": True})
+async def fudan_venue_book(
+    day: ClassroomDay, venue_id: VenueId, start_time: ClassroomClock, end_time: ClassroomClock,
+    phone: Annotated[str, Field(pattern=r"^[0-9]{6,20}$", description="联系手机号，学校预约表单必填。")],
+    confirm: StrictBool = False,
+) -> venue.Result:
+    """提交一条真实的体育场馆预约。先展示场馆、日期、北京时间时段和空闲场地，得到用户对这组信息的明确确认后才传 confirm=true。结果未知时先核对预约记录。"""
+    return await venue.query(live.VenueQuery(
+        source="venue", operation="book", day=day, venue_id=venue_id, start_time=start_time,
+        end_time=end_time, phone=phone, confirm=confirm,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_venue_my_bookings(
+    size: Annotated[StrictInt, Field(ge=1, le=50, description="读取的预约条数上限。")] = 10,
+) -> venue.Result:
+    """列出本人体育场馆预约记录，含预约号、场馆、场地、时段、状态与是否可取消。提交或取消前先用它核对。"""
+    return await venue.query(live.VenueQuery(
+        source="venue", operation="bookings", day=datetime.now(p.TZ).date().isoformat(), size=size,
+    ))
+
+
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": True,
+                          "idempotentHint": True, "openWorldHint": True})
+async def fudan_venue_cancel(appointment_id: VenueId, confirm: StrictBool = False) -> venue.Result:
+    """取消一条体育场馆预约。先展示预约号、场馆与时段，得到用户明确确认后才传 confirm=true。只取消当前仍可取消的时段。"""
+    return await venue.query(live.VenueQuery(
+        source="venue", operation="cancel", day=datetime.now(p.TZ).date().isoformat(),
+        appointment_id=appointment_id, confirm=confirm,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
 async def fudan_weekly_timetable(week: Week, semester_id: Semester | None = None) -> p.Result:
     """读取个人本科课表的一周，按实际日期给出节次和教室。"""
     return await query(p.COURSES, week=week, wanted=semester_id)
@@ -412,7 +459,8 @@ TOOL_MODULES = {
     "campus": (
         fudan_classroom_availability, fudan_library_seats, fudan_library_book_seat,
         fudan_library_occupancy, fudan_canteen_crowd, fudan_dorm_electricity, fudan_bus_schedule,
-        fudan_ehall_apps,
+        fudan_ehall_apps, fudan_venue_availability, fudan_venue_book,
+        fudan_venue_my_bookings, fudan_venue_cancel,
     ),
     "forum": (fudan_forum_latest, fudan_forum_search, fudan_forum_thread),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
@@ -436,6 +484,8 @@ def configure_tools(args):
             allowed.discard(fudan_student_mail_send)
         if args.read_only:
             allowed.discard(fudan_library_book_seat)
+            allowed.discard(fudan_venue_book)
+            allowed.discard(fudan_venue_cancel)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:
@@ -455,10 +505,12 @@ async def pin(context, routes):
     return False
 
 
-async def login(webvpn: bool, library_login: bool = False, canteen_login: bool = False, ecard_login: bool = False):
+async def login(webvpn: bool, library_login: bool = False, canteen_login: bool = False,
+                ecard_login: bool = False, venue_login: bool = False):
     with b.profile_lock() as root:
         routes = b.read_routes(root)
-        async with b.browser(root, manual=True) as context:
+        async with b.browser(root, manual=True, user_agent=venue.CHROME_UA if venue_login else None,
+                             extra_args=venue.WAF_ARGS if venue_login else ()) as context:
             page = context.pages[0] if context.pages else await context.new_page()
             entry = b.WEBVPN if webvpn else b.configured_jwgl(routes) + b.TIMETABLE_PATH
             if library_login:
@@ -467,6 +519,8 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                 entry = canteen.URL
             elif ecard_login:
                 entry = ecard.INDEX
+            elif venue_login:
+                entry = venue.HOME
             try:
                 await b.navigate(page, entry, inspect_auth=False)
             except b.BrowserError:
@@ -480,6 +534,8 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     return await classrooms.read_in_browser(context, root, request)
                 if isinstance(request, live.LibraryQuery):
                     return await library.read_in_browser(context, root, request)
+                if isinstance(request, live.VenueQuery):
+                    return await venue.read_in_browser(context, root, request)
                 if isinstance(request, live.ElearningQuery):
                     try:
                         return await elearning.in_browser(context, root, request)
@@ -516,15 +572,37 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     print("请在专用浏览器完成食堂的 UIS 登录。看到「食堂情况」后输入 canteen 验证。输入 done 关闭浏览器。", flush=True)
                 elif ecard_login:
                     print("请在专用浏览器完成校园一卡通的 UIS 登录。看到「消费查询」后即可在 MCP 查询。输入 done 关闭浏览器。", flush=True)
+                elif venue_login:
+                    print("请在专用浏览器完成复旦 UIS 登录，等体育场馆预约页加载出来。"
+                          "输入 venue 验证会话，输入 done 关闭浏览器。", flush=True)
                 else:
                     print("请在专用浏览器手动登录。看到图书馆首页后输入 library 保存会话。原有登记命令为 jwgl 和 forum。输入 done 关闭浏览器。", flush=True)
                 while True:
                     try:
-                        command = (await asyncio.to_thread(input, "jwgl / forum / library / canteen / done > ")).strip()
+                        prompt = ("jwgl / forum / library / canteen / venue / done > " if venue_login
+                                  else "jwgl / forum / library / canteen / done > ")
+                        command = (await asyncio.to_thread(input, prompt)).strip()
                     except EOFError:
                         return
                     if command == "done":
                         return
+                    if command == "venue":
+                        if not venue_login:
+                            print("本次登录没有开启场馆模式，请用 login --venue 重新启动。", flush=True)
+                            continue
+                        try:
+                            async with login_lock:
+                                venue_page = next((tab for tab in reversed(context.pages)
+                                                   if tab.url.startswith(venue.ORIGIN)), None)
+                                if venue_page is None:
+                                    raise venue.login_required()
+                                venues = await venue.list_venues(venue_page)
+                            print(f"已验证场馆会话，共 {len(venues)} 个场馆。", flush=True)
+                        except p.SourceError as error:
+                            print(str(error), flush=True)
+                        except (b.BrowserError, OSError):
+                            print("场馆接口暂时不可用，请保留当前浏览器并稍后重试。", flush=True)
+                        continue
                     if command == "canteen":
                         try:
                             async with login_lock:
@@ -602,8 +680,11 @@ def main():
     login_entry.add_argument("--library", action="store_true", help="在浏览器打开图书馆空间预约系统")
     login_entry.add_argument("--canteen", action="store_true", help="在浏览器打开复旦食堂情况")
     login_entry.add_argument("--ecard", action="store_true", help="在浏览器打开校园一卡通消费查询")
+    login_entry.add_argument("--venue", action="store_true", help="在浏览器打开体育场馆预约系统")
     clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
     clear.add_argument("--yes", action="store_true", required=True)
+    check = commands.add_parser("venue-check", help="校验体育场馆会话与接口")
+    check.add_argument("--day", required=True, help="校验用的日期，YYYY-MM-DD")
     store = commands.add_parser("store-login", help="将复旦登录资料保存到系统安全凭据库")
     store.add_argument("--stdin", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("forget-login", help="从系统安全凭据库移除保存的登录资料")
@@ -619,7 +700,15 @@ def main():
         elif args.command == "forum-session-status":
             print(json.dumps(forum_vpn.session_status(b.state_dir()), ensure_ascii=False, indent=2))
         elif args.command == "login":
-            asyncio.run(login(args.webvpn, args.library, args.canteen, args.ecard))
+            asyncio.run(login(args.webvpn, args.library, args.canteen, args.ecard, args.venue))
+        elif args.command == "venue-check":
+            result = asyncio.run(venue.query(live.VenueQuery(source="venue", day=args.day)))
+            if result.status == "ok":
+                names = "、".join(item.name for item in (result.venues or [])[:6])
+                print(f"校验通过：拿到 {len(result.venues or [])} 个场馆（{names}）", flush=True)
+            else:
+                print(f"校验未通过：{result.status} — {result.message}", flush=True)
+            raise SystemExit(0 if result.status == "ok" else 1)
         elif args.command == "clear-session":
             with b.profile_lock() as root:
                 b.clear_browser(root)

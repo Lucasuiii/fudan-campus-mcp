@@ -53,6 +53,13 @@ TOOLS = {
     "fudan_dorm_electricity": {},
     "fudan_bus_schedule": {},
     "fudan_ehall_apps": {},
+    "fudan_venue_availability": {"day": "2042-09-08"},
+    "fudan_venue_book": {
+        "day": "2042-09-08", "venue_id": "938", "start_time": "08:00", "end_time": "09:00",
+        "phone": "13800138000", "confirm": False,
+    },
+    "fudan_venue_my_bookings": {"size": 10},
+    "fudan_venue_cancel": {"appointment_id": "981155", "confirm": False},
 }
 
 
@@ -65,7 +72,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             (["--read-only", "--module", "campus", "--module", "forum"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
-              "fudan_ehall_apps", "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread"}),
+              "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
+              "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
             (["--read-only", "--module", "ecard"],
@@ -73,7 +81,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             (["--read-only", "--module", "campus", "--ecard"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
-              "fudan_ehall_apps",
+              "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
               "fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
             (["--course-only", "--student-mail"], {"fudan_weekly_timetable", "fudan_course_exams"}),
         )
@@ -130,7 +138,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual({tool.name for tool in listed.tools},
                                      TOOLS.keys() | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"})
                     for tool in listed.tools:
-                        booking = tool.name == "fudan_library_book_seat"
+                        booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
+                                                "fudan_venue_cancel"}
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)
                         self.assertTrue(tool.outputSchema)
                         if tool.name == "fudan_jw_notices":

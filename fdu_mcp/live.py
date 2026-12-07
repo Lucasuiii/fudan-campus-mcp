@@ -73,6 +73,22 @@ class LibraryQuery(BaseModel):
     limit: StrictInt = Field(default=30, ge=1, le=100)
 
 
+class VenueQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["venue"]
+    operation: Literal["availability", "book", "bookings", "cancel"] = "availability"
+    day: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    venue_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    venue_name: str | None = Field(default=None, min_length=1, max_length=100)
+    start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    phone: str | None = Field(default=None, pattern=r"^[0-9]{6,20}$")
+    appointment_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
+    confirm: bool = False
+    size: StrictInt = Field(default=10, ge=1, le=50)
+
+
 class ElearningQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -191,7 +207,7 @@ class EhallAppsQuery(BaseModel):
     limit: StrictInt = Field(default=30, ge=1, le=100)
 
 
-Request = (Query | ForumQuery | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
+Request = (Query | ForumQuery | ClassroomQuery | LibraryQuery | VenueQuery | ElearningQuery | AcademicQuery
            | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | EcardBalanceQuery
            | NoticeQuery | GradesQuery | CurriculumQuery | ElectricityQuery | BusQuery
            | EhallAppsQuery)
