@@ -166,7 +166,8 @@ async def _authenticate(client, info, root, attempt_file, enrollment, before_sub
     if before_submit is not None:
         await before_submit()
     window_file = root / OTP_WINDOW
-    if window_file.exists() and window_file.read_text(encoding="ascii") == str(int(time.time() // 30)):
+    if (key is not None and window_file.exists()
+            and window_file.read_text(encoding="ascii") == str(int(time.time() // 30))):
         raise parsers.SourceError("request_failed", "本轮 UIS 动态口令已提交，请等待下个口令周期再试。")
     try:
         marker.touch(mode=0o600, exist_ok=False)

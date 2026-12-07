@@ -112,6 +112,32 @@ class CanteenUisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(otp["authPara"], {"loginName": "fictional", "otpCode": "654321"})
         self.page.goto.assert_awaited_once_with(callback, wait_until="commit", timeout=14000)
 
+    async def test_password_only_service_can_sign_in_after_another_service_used_totp(self):
+        (self.root / uis.OTP_WINDOW).write_text("100", encoding="ascii")
+        callback = uis.CANTEEN_URL + "?ticket=fixture"
+        with (patch.object(uis.time, "time", return_value=3005),
+              patch.object(uis, "next_code", AsyncMock()) as next_code):
+            self.client.post.side_effect = [self.methods]
+            with self.assertRaises(SourceError) as blocked:
+                await uis._authenticate(
+                    self.client, uis.login_context(self.page.url), self.root,
+                    "with-otp.pending", self.enrollment,
+                )
+            self.assertEqual(blocked.exception.status, "request_failed")
+            self.client.post.assert_awaited_once()
+            self.client.post.reset_mock()
+            self.client.post.side_effect = [
+                self.methods, reply({"code": 200, "loginToken": "fixture"}),
+                reply(document=f'<script>location.href="{callback}";</script>'),
+            ]
+            result = await uis._authenticate(
+                self.client, uis.login_context(self.page.url), self.root,
+                "password-only.pending", (self.enrollment[0], None),
+            )
+        self.assertEqual(result, callback)
+        self.assertEqual(self.client.post.await_args_list[1].kwargs["data"]["authModuleCode"], "userAndPwd")
+        next_code.assert_not_awaited()
+
     async def test_http_login_does_not_follow_off_site_redirect(self):
         response = reply(status=302)
         response.headers["location"] = "https://example.invalid/authserver/login"
