@@ -612,12 +612,28 @@ def parse_curriculum_payload(body: str) -> tuple[list[CurriculumModule], str]:
     return [], ""
 
 
-async def read_curriculum(context, root, request: live.CurriculumQuery) -> CurriculumResult:
+async def read_curriculum(context, root, request: live.CurriculumQuery, *, api_only=False) -> CurriculumResult:
     page = None
     try:
-        page = await context.new_page()
+        if not api_only:
+            page = await context.new_page()
         base, student_id, _, _, _ = await _load_student_context(context, page, root)
         referer = base + browser.TIMETABLE_PATH
+        try:
+            body = await browser.get_body(context, f"{base}{PROGRAM_PAGE}/new-info/{student_id}", referer)
+        except p.SourceError as error:
+            if error.status == "login_required":
+                raise
+        else:
+            modules, text = parse_curriculum_payload(body)
+            if modules and text:
+                return CurriculumResult(
+                    status="ok", message="已读取培养方案完成情况。",
+                    fetched_at=datetime.now(p.TZ), modules=modules, text=text,
+                )
+        if api_only:
+            raise services.BrowserNeeded()
+
         fallback: tuple[list[CurriculumModule], str] | None = None
 
         for suffix in (f"/json/{student_id}", f"/info/{student_id}"):
@@ -697,8 +713,7 @@ async def query_curriculum(request: live.CurriculumQuery) -> CurriculumResult:
             with browser.profile_lock() as root:
                 if not (root / "chromium").exists():
                     raise browser.login_required()
-                async with browser.browser(root) as context:
-                    return await read_curriculum(context, root, request)
+                return await services.read_with_jwgl_session(root, request, read_curriculum)
         except p.SourceError as error:
             return CurriculumResult(status=error.status, message=str(error))
         except (browser.BrowserError, OSError, ValueError):

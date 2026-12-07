@@ -1,11 +1,12 @@
 """Read-only dorm electricity balance, recharge history, and usage records."""
 import asyncio
+import html
 import json
 import re
 from contextlib import suppress
 from datetime import datetime
 from typing import Literal
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from pydantic import BaseModel
 
@@ -17,6 +18,8 @@ ZLAPP_INFO = f"{ZLAPP_BASE}/fudanelec/wap/default/info"
 ZLAPP_HIS = f"{ZLAPP_BASE}/fudanelec/wap/default/his"
 MY_ELECTRICITY = "https://my.fudan.edu.cn/data_tables/ykt_xszsqyydqk.json"
 ZLAPP_ATTEMPT = "zlapp-login.pending"
+ZLAPP_CAS = canteen_uis.UIS + "/idp/authCenter/authenticate?" + urlencode({"service": ZLAPP_SSO})
+ZLAPP_CALLBACK = re.compile(re.escape(ZLAPP_SSO.split("?")[0]) + r"""\?[^\s"'<>]+""")
 
 
 class ElectricityStatus(BaseModel):
@@ -175,11 +178,79 @@ async def zlapp_response(response):
         await response.dispose()
 
 
+def _zlapp_callback(document):
+    for url in ZLAPP_CALLBACK.findall(html.unescape(document)):
+        parts = browser.https_parts(url)
+        values = parse_qs(parts.query)
+        if (parts.hostname == "zlapp.fudan.edu.cn" and parts.path == "/a_fudanzlapp/api/sso/index"
+                and values.get("sso") == ["1"] and len(values.get("ticket", [])) == 1):
+            return url
+    raise p.changed("复旦 UIS 未返回校区服务的官方回跳。")
+
+
+async def authenticate_zlapp_http(client, root, *, attempt_file=ZLAPP_ATTEMPT):
+    marker = root / attempt_file
+    if marker.exists():
+        return None
+    payload = await asyncio.to_thread(credentials.read_credential, root)
+    if payload is None:
+        return None
+    response = await client.get(ZLAPP_CAS, timeout=8000, max_redirects=0)
+    try:
+        target = response.headers.get("location")
+        if not 300 <= response.status < 400 or not target:
+            return None
+        parts = browser.https_parts(urljoin(ZLAPP_CAS, target))
+        fragment, _, query = parts.fragment.partition("?")
+        fields = parse_qs("&".join((parts.query, query)))
+        keys = fields.get("lck", [])
+        if (parts.netloc != "id.fudan.edu.cn" or parts.path != "/ac/" or fragment != "/index"
+                or fields.get("entityId") != [ZLAPP_BASE] or len(keys) != 1 or not 0 < len(keys[0]) <= 4096):
+            return None
+        account = credentials.Credential(**json.loads(payload))
+    finally:
+        await response.dispose()
+    try:
+        url = await canteen_uis._authenticate(
+            client, {"entityId": ZLAPP_BASE, "lck": keys[0]}, root, attempt_file,
+            (account, None), resolve_callback=_zlapp_callback,
+        )
+    except p.SourceError:
+        if marker.exists():
+            raise
+        return None
+
+    for _ in range(5):
+        response = await client.get(url, timeout=8000, max_redirects=0)
+        try:
+            target = response.headers.get("location")
+            if response.status == 200 or (300 <= response.status < 400 and not target):
+                # ZLAPP can set the session cookie on the first hop and end the next
+                # hop with a 302 without Location. Verify access at the fixed data URL.
+                break
+            if not 300 <= response.status < 400:
+                raise browser.login_required()
+            url = urljoin(url, target)
+            if browser.https_parts(url).hostname != "zlapp.fudan.edu.cn":
+                raise browser.login_required()
+        finally:
+            await response.dispose()
+    else:
+        raise browser.login_required()
+
+    response = await client.get(ZLAPP_INFO, timeout=8000, max_redirects=0)
+    try:
+        info = await zlapp_response(response)
+    except campus_session.BrowserNeeded:
+        raise browser.login_required() from None
+    credentials.reset_attempt(root, attempt_file=attempt_file)
+    return info
+
+
 async def _restore_zlapp_session(context, root):
     page = await context.new_page()
     try:
-        cas_url = "https://id.fudan.edu.cn/idp/authCenter/authenticate?" + urlencode({"service": ZLAPP_SSO})
-        await page.goto(cas_url, wait_until="domcontentloaded", timeout=20000)
+        await page.goto(ZLAPP_CAS, wait_until="domcontentloaded", timeout=20000)
         submitted = False
         loop = asyncio.get_running_loop()
         until = loop.time() + 26
@@ -217,7 +288,10 @@ async def zlapp_info(context, root, *, api_only=False):
         return await zlapp_response(response)
     except campus_session.BrowserNeeded:
         if api_only:
-            raise
+            data = await authenticate_zlapp_http(context.request, root)
+            if data is None:
+                raise
+            return data
     return await _restore_zlapp_session(context, root)
 
 
@@ -340,7 +414,7 @@ async def query(request: live.ElectricityQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
-            return await campus_session.read(root, request, read)
+            return await campus_session.read(root, request, read, start_direct=True)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):

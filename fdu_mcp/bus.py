@@ -122,8 +122,10 @@ async def read(context, root, request: live.BusQuery, *, api_only=False) -> Resu
             text = await fetch()
         except campus_session.BrowserNeeded:
             if api_only:
-                raise
-            await electricity._restore_zlapp_session(context, root)
+                if await electricity.authenticate_zlapp_http(context.request, root) is None:
+                    raise
+            else:
+                await electricity._restore_zlapp_session(context, root)
             try:
                 text = await fetch()
             except campus_session.BrowserNeeded:
@@ -155,7 +157,7 @@ async def query(request: live.BusQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
-            return await campus_session.read(root, request, read)
+            return await campus_session.read(root, request, read, start_direct=True)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):

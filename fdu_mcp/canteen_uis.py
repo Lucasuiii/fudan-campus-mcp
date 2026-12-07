@@ -120,7 +120,7 @@ async def authenticate(page, root, attempt_file, enrollment):
     await page.goto(callback, wait_until="commit", timeout=14000)
 
 
-async def _authenticate(client, info, root, attempt_file, enrollment, before_submit=None):
+async def _authenticate(client, info, root, attempt_file, enrollment, before_submit=None, *, resolve_callback=callback_url):
     account, key = enrollment
     headers = {"Origin": UIS, "Referer": UIS + "/ac/"}
     methods = await response_json(await client.post(UIS + "/idp/authn/queryAuthMethods", data=info,
@@ -183,7 +183,7 @@ async def _authenticate(client, info, root, attempt_file, enrollment, before_sub
         return response
 
     if supplement_chain is not None:
-        if methods.get("userName") not in (None, "", account.username):
+        if key is None or methods.get("userName") not in (None, "", account.username):
             raise login_required()
         code = await next_code(root, key)
         first = await execute({
@@ -197,7 +197,7 @@ async def _authenticate(client, info, root, attempt_file, enrollment, before_sub
                                "authPara": {"loginName": account.username, "password": password, "verifyCode": ""}})
         if first.get("second"):
             modules = first.get("moduleCodes")
-            if (not isinstance(modules, list) or "userAndOtp" not in modules
+            if (key is None or not isinstance(modules, list) or "userAndOtp" not in modules
                     or not first.get("authChainCode") or not first.get("requestNumber")
                     or first.get("userName") not in (None, "", account.username)):
                 raise login_required()
@@ -216,7 +216,7 @@ async def _authenticate(client, info, root, attempt_file, enrollment, before_sub
         target = await redirect.text()
     else:
         raise parsers.SourceError("request_failed", "复旦 UIS 的食堂回跳失败。")
-    return callback_url(target)
+    return resolve_callback(target)
 
 
 async def authenticate_http(client, root, attempt_file):

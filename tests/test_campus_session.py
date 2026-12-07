@@ -33,7 +33,8 @@ class CampusReadTest(unittest.IsolatedAsyncioTestCase):
 
         transport.post.side_effect = None
         transport.post.return_value = response(status=401)
-        with self.assertRaises(campus_session.BrowserNeeded):
+        with (patch.object(electricity, "authenticate_zlapp_http", AsyncMock(return_value=None)),
+              self.assertRaises(campus_session.BrowserNeeded)):
             await bus.read(SimpleNamespace(request=transport), None, live.BusQuery(source="bus"), api_only=True)
 
     async def test_electricity_uses_the_verified_response_without_a_second_get(self):
@@ -77,3 +78,37 @@ class CampusCacheTest(unittest.IsolatedAsyncioTestCase):
                 restored = await campus_session.read(root, None, reader)
                 self.assertEqual(restored.status, "ok")
                 launch.assert_called_once()
+
+
+class ZlappCallbackTest(unittest.TestCase):
+    def test_zlapp_accepts_only_the_scoped_official_ticket(self):
+        from fdu_mcp.parsers import SourceError
+
+        callback = electricity.ZLAPP_SSO + "&ticket=fixture"
+        self.assertEqual(electricity._zlapp_callback(callback.replace("&", "&amp;")), callback)
+        for url in (
+            "https://example.invalid/a_fudanzlapp/api/sso/index?sso=1&ticket=fixture",
+            electricity.ZLAPP_SSO + "&ticket=fixture&ticket=another",
+            electricity.ZLAPP_BASE + "/unrelated?sso=1&ticket=fixture",
+        ):
+            with self.subTest(url=url), self.assertRaises(SourceError):
+                electricity._zlapp_callback(url)
+
+
+class DirectCurriculumTest(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_direct_curriculum_endpoint_without_rendering(self):
+        from fdu_mcp import browser, student_record
+
+        context = SimpleNamespace(new_page=AsyncMock())
+        module = student_record.CurriculumModule(name="虚构模块")
+        with (patch.object(student_record, "_load_student_context",
+                           AsyncMock(return_value=(browser.JWGL, 123456, None, {}, []))),
+              patch.object(browser, "get_body", AsyncMock(return_value="fixture")) as get,
+              patch.object(student_record, "parse_curriculum_payload", return_value=([module], "虚构表格"))):
+            result = await student_record.read_curriculum(
+                context, None, live.CurriculumQuery(source="curriculum"), api_only=True,
+            )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.modules, [module])
+        self.assertTrue(get.await_args.args[1].endswith("/new-info/123456"))
+        context.new_page.assert_not_awaited()
