@@ -85,7 +85,7 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
     async def test_saved_session_miss_waits_for_academic_browser_to_finish(self):
         finished = asyncio.Event()
 
-        async def academic(*_args):
+        async def academic(*_args, **_kwargs):
             await asyncio.sleep(0)
             finished.set()
             return [], [overview.report(p.EXAMS, entries=[])], None
@@ -102,7 +102,7 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_saved_canvas_query_starts_before_academics_finishes(self):
         started = asyncio.Event()
-        async def academic(*_args):
+        async def academic(*_args, **_kwargs):
             await asyncio.wait_for(started.wait(), timeout=1)
             return [], [overview.report(p.EXAMS, error=TimeoutError())], None
         async def saved(_root, start, _end):
@@ -115,6 +115,18 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
         fallback.assert_not_awaited()
         self.assertEqual(result.status, "partial")
         self.assertEqual(result.items[0].title, "示例作业")
+
+    async def test_interface_agenda_uses_both_authenticated_sources(self):
+        academic = AsyncMock(return_value=([], [overview.report(p.COURSES, entries=[])], None))
+        saved = AsyncMock(return_value=([], [overview.report(overview.ASSIGNMENTS, entries=[])]))
+        with (patch.object(overview, "academics", academic),
+              patch.object(overview, "saved_assignment_source", saved),
+              patch.object(overview, "assignment_source", AsyncMock()) as fallback):
+            request = OverviewQuery(source="overview", window="today")
+            result = await overview.read(None, None, request, api_only=True)
+        self.assertEqual(result.status, "empty")
+        self.assertTrue(academic.await_args.kwargs["api_only"])
+        fallback.assert_not_awaited()
 
     async def test_a_slow_course_keeps_assignments_from_other_courses(self):
         today = date(2042, 9, 10)

@@ -70,14 +70,15 @@ def classes_between(table, monday, start, end):
             for item in entries_between(p.classes(table, monday, week), start, end)]
 
 
-async def academics(context, root, start, end):
+async def academics(context, root, start, end, *, api_only=False):
     items = []
     reports = []
     page = None
     try:
         try:
             async with asyncio.timeout(30):
-                page = await context.new_page()
+                if not api_only:
+                    page = await context.new_page()
                 base = browser.configured_jwgl(browser.read_routes(root))
                 table, _, monday = await services.timetable_data(context, page, base, root=root)
         except FAILURES as error:
@@ -268,17 +269,26 @@ async def overdue_result(root, context=None):
     return assemble(start, end, *found)
 
 
-async def read(context, root, request):
+async def read(context, root, request, *, api_only=False, saved=None):
     if request.window == "overdue":
         return await overdue_result(root, context)
     start, end = interval(request.window, datetime.now(p.TZ).date())
     async with asyncio.TaskGroup() as tasks:
-        saved_assignments = tasks.create_task(saved_assignment_source(root, start, end))
-        items, reports, exam_args = await academics(context, root, start, end)
-        supplement = tasks.create_task(public_source(exam_args, root, start, end)) if exam_args is not None else None
+        saved_assignments = saved if saved is not None else tasks.create_task(saved_assignment_source(root, start, end))
+        items, reports, exam_args = await academics(context, root, start, end, api_only=api_only)
+        auth_required = api_only and any(row.status == "login_required" for row in reports)
+        supplement = (
+            tasks.create_task(public_source(exam_args, root, start, end))
+            if exam_args is not None and not auth_required else None
+        )
         assignments = await saved_assignments
-        if assignments is None:
+        if assignments is None and not api_only:
             assignments = await assignment_source(context, root, start, end)
+    if auth_required:
+        # Let the shared portal path renew only the teaching-system session.
+        return assemble(start, end, [], reports).model_copy(update={"status": "login_required"})
+    if assignments is None:
+        raise services.BrowserNeeded()
     results = [assignments]
     if supplement is not None:
         results.append(supplement.result())
@@ -296,8 +306,19 @@ async def query(request):
         with browser.profile_lock() as root:
             if request.window == "overdue":
                 return await overdue_result(root)
-            async with browser.browser(root) as context:
-                return await read(context, root, request)
+            start, end = interval(request.window, datetime.now(p.TZ).date())
+            saved = asyncio.create_task(saved_assignment_source(root, start, end))
+
+            async def read_agenda(context, state, operation, *, api_only=False):
+                return await read(context, state, operation, api_only=api_only, saved=saved)
+
+            try:
+                return await services.read_with_jwgl_session(root, request, read_agenda)
+            finally:
+                if not saved.done():
+                    saved.cancel()
+                with suppress(asyncio.CancelledError):
+                    await saved
     except FAILURES as error:
         start, end = interval(request.window, datetime.now(p.TZ).date())
         sources = (ASSIGNMENTS,) if request.window == "overdue" else (p.COURSES, p.EXAMS, ASSIGNMENTS)
