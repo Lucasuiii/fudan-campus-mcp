@@ -484,12 +484,16 @@ async def wait_auth(page, seconds: float) -> str:
 async def ready(page, context, root) -> None:
     """打开预约页，等瑞数质询跑完；未登录时走一次预约系统自己的 CAS。"""
     await drop_stale_waf(context)
-    try:
-        await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
-    except BrowserError:
-        raise SourceError("request_failed", "预约页打不开，请检查网络或稍后再试。") from None
+    for attempt in range(2):
+        try:
+            await page.goto(HOME, wait_until="domcontentloaded", timeout=25000)
+            break
+        except BrowserError:
+            if attempt == 1:
+                raise SourceError("request_failed", "预约页打不开，请检查网络或稍后再试。") from None
 
     if await wait_auth(page, 12) == "ok":
+        credentials.reset_attempt(root)
         return
 
     # 预约系统有自己的 CAS service（/reservation/api/login/cas），需单独换一次票
@@ -498,6 +502,15 @@ async def ready(page, context, root) -> None:
     except BrowserError:
         raise login_required() from None
     if credentials.uis_sign_in(page.url):
+        try:
+            await page.wait_for_url(lambda url: HOST in url, wait_until="domcontentloaded", timeout=5000)
+        except BrowserError:
+            pass
+    if credentials.uis_sign_in(page.url):
+        try:
+            await page.locator(credentials.ACCOUNT_SELECTOR).first.wait_for(state="visible", timeout=6000)
+        except BrowserError:
+            pass
         if not await credentials.submit_password(page, root, keyboard=True):
             raise login_required()
         try:
@@ -511,6 +524,7 @@ async def ready(page, context, root) -> None:
             raise login_required() from None
     if await wait_auth(page, 12) != "ok":
         raise login_required()
+    credentials.reset_attempt(root)
 
 
 async def list_venues(page) -> list[Venue]:

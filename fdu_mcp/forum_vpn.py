@@ -254,23 +254,51 @@ async def read(path, parameters):
     return await read_with_session(lambda context, root: read_in_browser(context, root, path, parameters))
 
 
+def _replace_route_cookie(cookies, route_cookie):
+    kept = [
+        cookie for cookie in cookies
+        if not (isinstance(cookie, dict)
+                and str(cookie.get("domain", "")).lstrip(".") == campus_gateway.VPN_HOST
+                and cookie.get("name") == "route")
+    ]
+    kept.append(route_cookie)
+    return kept
+
+
+class MalformedCookies(BrowserRequired):
+    """Cached gateway cookies could not be loaded cleanly."""
+
+
+async def _gateway_request(cookies, load, root):
+    async with async_playwright() as playwright:
+        try:
+            request = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
+        except browser.BrowserError as error:
+            # The browser profile can still contain a usable session
+            # if a previously persisted snapshot is malformed.
+            raise MalformedCookies from error
+        try:
+            return await load(GatewayRequest(request), root)
+        finally:
+            await request.dispose()
+
+
 async def read_with_session(load):
     with browser.profile_lock() as root:
         cookies = saved_vpn_cookies(root)
         if cookies:
             try:
-                async with async_playwright() as playwright:
-                    try:
-                        request = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
-                    except browser.BrowserError as error:
-                        # The browser profile can still contain a usable session
-                        # if a previously persisted snapshot is malformed.
-                        cookies = []
-                        raise BrowserRequired from error
-                    try:
-                        return await load(GatewayRequest(request), root)
-                    finally:
-                        await request.dispose()
+                try:
+                    return await _gateway_request(cookies, load, root)
+                except MalformedCookies:
+                    cookies = []
+                except (browser.BrowserError, TimeoutError):
+                    route_cookie = await webvpn_cas.probe_healthy_route()
+                    if route_cookie is None:
+                        raise
+                    cookies = _replace_route_cookie(cookies, route_cookie)
+                    save_private_json(token_file(root).with_name("gateway-session.json"), cookies)
+                    return await _gateway_request(cookies, load, root)
             except BrowserRequired:
                 pass
         async with browser.browser(root) as context:

@@ -108,6 +108,52 @@ def vpn_cookies(client):
     return [cookie for cookie in client.cookies.jar if cookie.domain.lstrip(".") == VPN_HOST]
 
 
+def _cookie_dict(cookie):
+    return dict(
+        name=cookie.name, value=cookie.value, domain=cookie.domain,
+        path=cookie.path, secure=cookie.secure,
+        httpOnly=any(key.lower() == "httponly" for key in cookie._rest),
+        **({"expires": cookie.expires} if cookie.expires is not None else {}),
+    )
+
+
+def _drop_route_cookie(client):
+    for cookie in list(client.cookies.jar):
+        if cookie.domain.lstrip(".") == VPN_HOST and cookie.name == "route":
+            client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+
+
+async def select_healthy_route(client, *, attempts: int = 8, probe_timeout: float = 3.5) -> bool:
+    """Probe WebVPN login until the load balancer assigns a responsive backend node."""
+    for _ in range(attempts):
+        _drop_route_cookie(client)
+        try:
+            response = await client.get(WEBVPN + "/login?cas_login=true", timeout=probe_timeout)
+        except httpx.TimeoutException:
+            continue
+        if response.status_code < 400:
+            return True
+    return False
+
+
+async def probe_healthy_route(*, attempts: int = 8, probe_timeout: float = 3.5) -> dict | None:
+    """Fetch a fresh responsive WebVPN route cookie independently of any session cookies."""
+    try:
+        async with httpx.AsyncClient(
+            trust_env=False, follow_redirects=False, timeout=probe_timeout,
+            headers={"User-Agent": "Mozilla/5.0"},
+        ) as client:
+            if not await select_healthy_route(client, attempts=attempts, probe_timeout=probe_timeout):
+                return None
+            route = next(
+                (cookie for cookie in vpn_cookies(client) if cookie.name == "route"),
+                None,
+            )
+            return _cookie_dict(route) if route is not None else None
+    except httpx.HTTPError:
+        return None
+
+
 async def redeem_ticket(client, ticket):
     received_headers = False
     destination = None
@@ -160,18 +206,15 @@ async def establish(credential):
                     headers={"User-Agent": "Mozilla/5.0", "Origin": UIS, "Referer": f"{UIS}/ac/"},
                 ) as client:
                     ticket = await issue_ticket(client, credential)
+                    if not await select_healthy_route(client):
+                        last_stage = "no_headers"
+                        continue
                     try:
                         cookies = await redeem_ticket(client, ticket)
                     except CallbackTimeout as error:
                         last_stage = error.stage
                         continue
-                    return [
-                        dict(name=cookie.name, value=cookie.value, domain=cookie.domain,
-                             path=cookie.path, secure=cookie.secure,
-                             httpOnly=any(key.lower() == "httponly" for key in cookie._rest),
-                             **({"expires": cookie.expires} if cookie.expires is not None else {}))
-                        for cookie in cookies
-                    ]
+                    return [_cookie_dict(cookie) for cookie in cookies]
     except (TimeoutError, httpx.TimeoutException):
         raise SourceError("request_failed", "复旦 WebVPN 登录请求超时。") from None
     except httpx.HTTPError:

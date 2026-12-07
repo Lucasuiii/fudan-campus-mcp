@@ -220,3 +220,29 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             result = await fudan_forum_search("虚构查询")
         self.assertEqual(result.status, "login_required")
         self.assertNotIn("fictional token", result.model_dump_json())
+
+    async def test_read_with_session_refreshes_route_cookie_on_timeout(self):
+        active = {"name": "wengine", "value": "ticket", "domain": "webvpn.fudan.edu.cn", "path": "/", "expires": -1}
+        stale = {"name": "route", "value": "dead-node", "domain": "webvpn.fudan.edu.cn", "path": "/", "expires": -1}
+        fresh = {"name": "route", "value": "healthy-node", "domain": "webvpn.fudan.edu.cn", "path": "/", "expires": -1}
+        seen_routes = []
+
+        async def fake_gateway(cookies, load, root):
+            route = next((c["value"] for c in cookies if c["name"] == "route"), None)
+            seen_routes.append(route)
+            if len(seen_routes) == 1:
+                raise TimeoutError("dead node")
+            return "ok"
+
+        with TemporaryDirectory() as directory, \
+                patch.object(forum_vpn.browser, "state_dir", return_value=Path(directory)):
+            root = Path(directory)
+            cache = forum_vpn.token_file(root).with_name("gateway-session.json")
+            forum_vpn.save_private_json(cache, [active, stale])
+            with patch.object(forum_vpn, "_gateway_request", side_effect=fake_gateway), \
+                    patch.object(forum_vpn.webvpn_cas, "probe_healthy_route", new_callable=AsyncMock, return_value=fresh):
+                result = await forum_vpn.read_with_session(AsyncMock())
+            self.assertEqual(result, "ok")
+            self.assertEqual(seen_routes, ["dead-node", "healthy-node"])
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            self.assertEqual(next(c["value"] for c in saved if c["name"] == "route"), "healthy-node")
