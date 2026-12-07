@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import academic, browser, canteen_uis, credentials, live, parsers as p
+from . import academic, browser, campus_session, canteen_uis, credentials, live, parsers as p
 
 URL = canteen_uis.CANTEEN_URL
 ATTEMPT = "canteen-login.pending"
@@ -96,7 +96,7 @@ async def save_from_browser(context, root):
     raise login_required()
 
 
-async def read(context, root, operation):
+async def read(context, root, operation, *, api_only=False):
     page = None
     try:
         try:
@@ -104,6 +104,19 @@ async def read(context, root, operation):
         except p.SourceError as error:
             if error.status not in {"login_required", "structure_changed"}:
                 raise
+            if api_only:
+                if error.status != "login_required" or not await canteen_uis.authenticate_http(
+                    context.request, root, ATTEMPT,
+                ):
+                    raise campus_session.BrowserNeeded() from None
+                try:
+                    result = present(await browser.get_body(context, URL, URL), operation.campus)
+                except p.SourceError as failed:
+                    if failed.status == "structure_changed":
+                        raise campus_session.BrowserNeeded() from None
+                    raise
+                credentials.reset_attempt(root, attempt_file=ATTEMPT)
+                return result
         else:
             credentials.reset_attempt(root, attempt_file=ATTEMPT)
             return result
@@ -157,8 +170,9 @@ async def query(operation):
         if shared is not None:
             return shared
         with browser.profile_lock() as root:
-            async with browser.browser(root) as context:
-                return await read(context, root, operation)
+            if not (root / "chromium").exists():
+                raise login_required()
+            return await campus_session.read(root, operation, read, start_direct=True)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError, TimeoutError):

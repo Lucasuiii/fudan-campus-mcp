@@ -8,12 +8,12 @@ import json
 import re
 import sys
 import time
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from . import credentials, parsers
+from . import browser, credentials, parsers
 
 UIS = "https://id.fudan.edu.cn"
 CANTEEN_ORIGIN = "https://my.fudan.edu.cn"
@@ -111,7 +111,16 @@ async def authenticate(page, root, attempt_file, enrollment):
     info = login_context(page.url)
     if info is None:
         raise login_required()
-    client = page.context.request
+
+    async def check_browser():
+        if login_context(page.url) != info or await page.locator(CAPTCHA_SELECTOR).count():
+            raise login_required()
+
+    callback = await _authenticate(page.context.request, info, root, attempt_file, enrollment, check_browser)
+    await page.goto(callback, wait_until="commit", timeout=14000)
+
+
+async def _authenticate(client, info, root, attempt_file, enrollment, before_submit=None):
     account, key = enrollment
     headers = {"Origin": UIS, "Referer": UIS + "/ac/"}
     methods = await response_json(await client.post(UIS + "/idp/authn/queryAuthMethods", data=info,
@@ -154,8 +163,8 @@ async def authenticate(page, root, attempt_file, enrollment):
             raise parsers.changed("无法识别复旦 UIS 公钥。") from None
 
     marker = root / attempt_file
-    if login_context(page.url) != info or await page.locator(CAPTCHA_SELECTOR).count():
-        raise login_required()
+    if before_submit is not None:
+        await before_submit()
     window_file = root / OTP_WINDOW
     if window_file.exists() and window_file.read_text(encoding="ascii") == str(int(time.time() // 30)):
         raise parsers.SourceError("request_failed", "本轮 UIS 动态口令已提交，请等待下个口令周期再试。")
@@ -207,4 +216,58 @@ async def authenticate(page, root, attempt_file, enrollment):
         target = await redirect.text()
     else:
         raise parsers.SourceError("request_failed", "复旦 UIS 的食堂回跳失败。")
-    await page.goto(callback_url(target), wait_until="commit", timeout=14000)
+    return callback_url(target)
+
+
+async def authenticate_http(client, root, attempt_file):
+    """Establish the my.fudan session via its official canteen UIS service."""
+    marker = root / attempt_file
+    if marker.exists():
+        return False
+    enrollment = await asyncio.to_thread(enrolled_credentials, root)
+    if enrollment is None:
+        return False
+
+    url = CANTEEN_URL
+    for expected in ("/authserver/login", "/idp/authCenter/authenticate", "/ac/"):
+        response = await client.get(url, timeout=8000, max_redirects=0)
+        try:
+            location = response.headers.get("location")
+            if not 300 <= response.status < 400 or not location:
+                return False
+            url = urljoin(url, location)
+        finally:
+            await response.dispose()
+        try:
+            parts = browser.https_parts(url)
+        except ValueError:
+            return False
+        if parts.netloc != "id.fudan.edu.cn" or parts.path != expected:
+            return False
+
+    info = login_context(url)
+    if info is None:
+        return False
+    try:
+        url = await _authenticate(client, info, root, attempt_file, enrollment)
+    except parsers.SourceError:
+        if marker.exists():
+            raise
+        return False
+
+    for _ in range(5):
+        response = await client.get(url, timeout=8000, max_redirects=0)
+        try:
+            if response.status == 200:
+                if browser.auth_html(await response.text()):
+                    break
+                return True
+            location = response.headers.get("location")
+            if not 300 <= response.status < 400 or not location:
+                break
+            url = urljoin(url, location)
+            if browser.https_parts(url).netloc != "my.fudan.edu.cn":
+                break
+        finally:
+            await response.dispose()
+    raise login_required()

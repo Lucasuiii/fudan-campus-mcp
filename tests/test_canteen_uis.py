@@ -111,3 +111,38 @@ class CanteenUisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(otp["requestNumber"], "supp-req")
         self.assertEqual(otp["authPara"], {"loginName": "fictional", "otpCode": "654321"})
         self.page.goto.assert_awaited_once_with(callback, wait_until="commit", timeout=14000)
+
+    async def test_http_login_does_not_follow_off_site_redirect(self):
+        response = reply(status=302)
+        response.headers["location"] = "https://example.invalid/authserver/login"
+        response.dispose = AsyncMock()
+        self.client.get = AsyncMock(return_value=response)
+        with patch.object(uis, "enrolled_credentials", return_value=self.enrollment):
+            self.assertFalse(await uis.authenticate_http(self.client, self.root, "http.pending"))
+        self.client.get.assert_awaited_once_with(uis.CANTEEN_URL, timeout=8000, max_redirects=0)
+        response.dispose.assert_awaited_once()
+        self.client.post.assert_not_awaited()
+
+    async def test_http_login_redeems_only_a_same_site_callback(self):
+        from unittest.mock import call
+
+        def redirect(location):
+            response = reply(status=302)
+            response.headers["location"] = location
+            response.dispose = AsyncMock()
+            return response
+
+        callback = uis.CANTEEN_URL + "?ticket=fixture"
+        landing = reply(document="<html>食堂情况</html>")
+        landing.dispose = AsyncMock()
+        urls = [uis.UIS + "/authserver/login", uis.UIS + "/idp/authCenter/authenticate",
+                self.page.url, callback, uis.CANTEEN_URL]
+        self.client.get = AsyncMock(side_effect=[
+            redirect(urls[0]), redirect(urls[1]), redirect(urls[2]), redirect(urls[4]), landing,
+        ])
+        with (patch.object(uis, "enrolled_credentials", return_value=self.enrollment),
+              patch.object(uis, "_authenticate", AsyncMock(return_value=callback)) as authenticate):
+            self.assertTrue(await uis.authenticate_http(self.client, self.root, "http.pending"))
+        authenticate.assert_awaited_once()
+        self.assertEqual(self.client.get.await_args_list,
+                         [call(url, timeout=8000, max_redirects=0) for url in [uis.CANTEEN_URL, *urls[:2], *urls[3:]]])

@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from pydantic import BaseModel
 
-from . import browser, campus_session, canteen_uis, electricity, live, parsers as p
+from . import browser, campus_session, canteen, canteen_uis, credentials, electricity, live, parsers as p
 
 CARD_INFO_URL = "https://my.fudan.edu.cn/data_tables/ykt_xx.json"
 MONEY_RE = re.compile(r"[-+]?\d+(?:\.\d{1,2})?")
@@ -91,11 +91,11 @@ async def read(context, root, _request: live.EcardBalanceQuery, *, api_only=Fals
     except p.SourceError as error:
         if error.status != "login_required":
             return Result(status=error.status, message=str(error))
-    if api_only:
-        raise campus_session.BrowserNeeded()
     try:
-        await electricity.ensure_my_fudan_session(context, root)
-        return await post_once()
+        await electricity.ensure_my_fudan_session(context, root, api_only=api_only)
+        result = await post_once()
+        credentials.reset_attempt(root, attempt_file=canteen.ATTEMPT)
+        return result
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):
@@ -110,7 +110,7 @@ async def query(request: live.EcardBalanceQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise browser.login_required()
-            return await campus_session.read(root, request, read)
+            return await campus_session.read(root, request, read, start_direct=True)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):

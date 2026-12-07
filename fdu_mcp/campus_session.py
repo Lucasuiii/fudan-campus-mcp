@@ -32,7 +32,7 @@ def _cookies(values):
             and (cookie["expires"] == -1 or cookie["expires"] > now)]
 
 
-async def read(root, request, reader):
+async def read(root, request, reader, *, start_direct=False):
     global _session
     profile = (root / "chromium").stat()
     key = (root, profile.st_dev, profile.st_ino)
@@ -40,10 +40,12 @@ async def read(root, request, reader):
     cookies = []
     if saved and saved.key == key and monotonic() < saved.deadline:
         cookies = _cookies(saved.cookies)
-    if cookies:
+    if cookies or start_direct:
         async with async_playwright() as playwright:
             try:
-                client = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
+                client = await playwright.request.new_context(
+                    storage_state={"cookies": cookies, "origins": []}, user_agent="Mozilla/5.0",
+                )
             except browser.BrowserError:
                 client = None
             if client is not None:
@@ -54,7 +56,10 @@ async def read(root, request, reader):
                 else:
                     if result.status in {"ok", "empty", "partial"}:
                         with suppress(browser.BrowserError, KeyError, TypeError, ValueError):
-                            saved.cookies = _cookies((await client.storage_state())["cookies"])
+                            updated = _cookies((await client.storage_state())["cookies"])
+                            if updated:
+                                deadline = saved.deadline if cookies else monotonic() + SESSION_TTL
+                                _session = Session(key, deadline, updated)
                     return result
                 finally:
                     await client.dispose()

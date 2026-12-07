@@ -221,22 +221,15 @@ async def zlapp_info(context, root, *, api_only=False):
     return await _restore_zlapp_session(context, root)
 
 
-async def ensure_my_fudan_session(context, root) -> None:
-    """Ensure my.fudan.edu.cn session is active, using TOTP enrollment when configured."""
-    check = await context.request.get("https://my.fudan.edu.cn/", timeout=10000, max_redirects=0)
-    try:
-        if check.status == 200:
-            body = await check.text()
-            if not browser.auth_html(body):
-                return
-    finally:
-        await check.dispose()
-
-    # Reuse canteen's my.fudan.edu.cn UIS + TOTP auth entry to establish session cleanly
+async def ensure_my_fudan_session(context, root, *, api_only=False):
+    if api_only:
+        if await canteen_uis.authenticate_http(context.request, root, canteen.ATTEMPT):
+            return
+        raise campus_session.BrowserNeeded()
+    # A 200 from the portal homepage alone does not establish access to the data APIs.
     probe = await canteen.read(context, root, live.CanteenQuery(source="canteen", campus=None))
-    if probe.status in {"ok", "empty"}:
-        return
-    raise p.SourceError(probe.status, probe.message)
+    if probe.status not in {"ok", "empty"}:
+        raise p.SourceError(probe.status, probe.message)
 
 
 async def _fetch_my_usage(context, root, limit: int, *, api_only=False) -> list[UsageRecord]:
@@ -282,10 +275,10 @@ async def _fetch_my_usage(context, root, limit: int, *, api_only=False) -> list[
     except p.SourceError as error:
         if error.status != "login_required":
             raise
-    if api_only:
-        raise campus_session.BrowserNeeded()
-    await ensure_my_fudan_session(context, root)
-    return await post_once()
+    await ensure_my_fudan_session(context, root, api_only=api_only)
+    result = await post_once()
+    credentials.reset_attempt(root, attempt_file=canteen.ATTEMPT)
+    return result
 
 
 async def read(context, root, request: live.ElectricityQuery, *, api_only=False) -> Result:
