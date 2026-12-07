@@ -176,9 +176,14 @@ async def ready(page, root: Path):
 def load_token(root: Path) -> str | None:
     path = root / SESSION_FILE
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r", encoding="utf-8") as file:
+        if os.name == "nt" and path.is_symlink():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "r", encoding="utf-8") as file:
             metadata = os.fstat(file.fileno())
-            if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
+            if not stat.S_ISREG(metadata.st_mode):
+                return None
+            if os.name != "nt" and stat.S_IMODE(metadata.st_mode) != 0o600:
                 return None
             return valid_token(file.read(4097))
     except (OSError, UnicodeError):
@@ -192,13 +197,15 @@ def valid_token(value) -> str | None:
 
 
 def save_token(root: Path, token: str):
-    with tempfile.NamedTemporaryFile(dir=root, mode="w", encoding="utf-8", delete=False) as file:
-        temporary = Path(file.name)
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root, mode="w", encoding="utf-8", delete=False) as file:
+            temporary = Path(file.name)
             file.write(token)
             file.flush()
-            temporary.replace(root / SESSION_FILE)
-        finally:
+        temporary.replace(root / SESSION_FILE)
+    finally:
+        if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 

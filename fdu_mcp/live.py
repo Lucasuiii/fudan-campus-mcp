@@ -1,6 +1,10 @@
-import asyncio
+﻿import asyncio
 from contextlib import asynccontextmanager, suppress
+import hmac
+import json
 from pathlib import Path
+import secrets
+import sys
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_validator
@@ -11,6 +15,7 @@ from . import parsers as p
 SOURCES = {"courses": p.COURSES, "exams": p.EXAMS}
 SOURCE_KEYS = {source: key for key, source in SOURCES.items()}
 SOCKET_NAME = "browser.sock"
+TCP_META_NAME = "browser.tcp.json"
 
 
 class Query(BaseModel):
@@ -187,8 +192,45 @@ REQUEST = TypeAdapter(Request)
 @asynccontextmanager
 async def serve(root: Path, read):
     """Keep data access inside the manually authenticated browser's process."""
-    socket_path = root / SOCKET_NAME
     lock = asyncio.Lock()
+
+    if sys.platform == "win32":
+        meta_path = root / TCP_META_NAME
+        token = secrets.token_hex(16)
+        token_bytes = token.encode("ascii")
+
+        async def handle_tcp(reader, writer):
+            try:
+                auth_line = await asyncio.wait_for(reader.readline(), timeout=5)
+                if not hmac.compare_digest(auth_line.strip(), token_bytes):
+                    return
+                line = await asyncio.wait_for(reader.readline(), timeout=5)
+                request = REQUEST.validate_json(line)
+                async with lock:
+                    result = await read(request)
+                writer.write(result.model_dump_json().encode() + b"\n")
+                await writer.drain()
+            except (ValueError, TimeoutError, OSError):
+                pass
+            finally:
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+
+        meta_path.unlink(missing_ok=True)
+        server = await asyncio.start_server(handle_tcp, host="127.0.0.1", port=0, limit=4096)
+        try:
+            port = server.sockets[0].getsockname()[1]
+            meta_tmp = root / ".browser.tcp.tmp"
+            meta_tmp.write_text(json.dumps({"port": port, "token": token}), encoding="utf-8")
+            meta_tmp.replace(meta_path)
+            async with server:
+                yield lock
+        finally:
+            meta_path.unlink(missing_ok=True)
+        return
+
+    socket_path = root / SOCKET_NAME
 
     async def handle(reader, writer):
         try:
@@ -217,6 +259,32 @@ async def serve(root: Path, read):
 
 
 async def relay(root: Path, request: Request, result_model=p.Result):
+    if sys.platform == "win32":
+        meta_path = root / TCP_META_NAME
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            port = int(meta["port"])
+            token = str(meta["token"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port, limit=1024 * 1024), timeout=3,
+            )
+        except (FileNotFoundError, ConnectionRefusedError, OSError):
+            return None
+        try:
+            writer.write(token.encode("ascii") + b"\n" + request.model_dump_json().encode() + b"\n")
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=82)
+            if not line:
+                return None
+            return result_model.model_validate_json(line)
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(root / SOCKET_NAME, limit=1024 * 1024), timeout=3,

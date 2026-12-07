@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -104,7 +104,10 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             root = Path(temp)
             request = live.Query(source="courses", week=13)
             async with live.serve(root, read):
-                self.assertEqual((root / live.SOCKET_NAME).stat().st_mode & 0o777, 0o600)
+                if sys.platform != "win32":
+                    self.assertEqual((root / live.SOCKET_NAME).stat().st_mode & 0o777, 0o600)
+                else:
+                    self.assertTrue((root / live.TCP_META_NAME).is_file())
                 for _ in range(2):
                     result = await live.relay(root, request)
                     self.assertEqual((result.status, result.items), ("empty", []))

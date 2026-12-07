@@ -14,8 +14,14 @@ published-exams-text.json
 *.pem
 *.key
 *.token
+*.dpapi
+.*.dpapi.tmp
+.win-session-cookies.tmp
 *.pending
 profile.lock
+browser.sock
+browser.tcp.json
+.browser.tcp.tmp
 *-session.json
 webvpn-manual-login-required
 *-token.json

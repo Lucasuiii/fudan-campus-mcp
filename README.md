@@ -8,7 +8,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20Tunnel-10A37F)](https://modelcontextprotocol.io/)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-555555)]()
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-555555)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [你可以这样问](#-你可以这样问你的-agent) · [功能与工具](#-功能概览与工具清单) · [快速部署](#-快速开始4-步本地部署) · [接入各大 Agent](#-接入各大-ai-agent--mcp-客户端) · [进阶配置](#-进阶配置自动重登linux-与学生云邮箱) · [FAQ](#-常见问题)
@@ -200,6 +200,8 @@ uv run --no-sync python -m fdu_mcp login
 | **读写 · 含图书馆预约** | `uv run --no-sync python -m fdu_mcp serve` | 20 | 需要 Agent 帮忙预约图书馆座位（仍需 `confirm=true`） |
 | **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 24 | 开放全部查询 + 图书馆预约 + 邮箱收发 + 校园卡流水（不加 `--ecard` 时为 23 项） |
 | **极简 · 仅课表与考试** | `uv run --no-sync python -m fdu_mcp serve --course-only` | 2 | 只保留周课表与考试查询 |
+
+Windows 安装 Google Chrome 后，可在项目目录用 `.\deploy\stdio.cmd` 启动只读 MCP，参数与表中相同。首次登录请使用上面的通用命令。
 
 > **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆预约与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
 
@@ -438,6 +440,15 @@ uv run --no-sync python -m fdu_mcp forget-login
 </details>
 
 <details>
+<summary><strong>Windows：配置 DPAPI 托管 UIS 凭据和食堂动态口令</strong></summary>
+
+在项目目录通过交互终端运行 `uv run --no-sync python -m fdu_mcp store-login` 保存 UIS 凭据。已在 UIS 绑定动态口令的账号，可以另用 `store-otp` 保存食堂自动重登所需种子。用 `forget-otp` 移除种子，或用 `forget-login` 一并移除账号凭据和种子。
+
+状态目录为 `%LOCALAPPDATA%\fudan-course-mcp`。DPAPI 快照只保留学校明确设定有效期且仍有效的复旦 Cookie。只在当前浏览器会话内有效的 Cookie 会随会话结束。浏览器沿用系统代理设置。
+
+</details>
+
+<details>
 <summary><strong>Linux：使用 systemd-creds 托管加密凭据与 sudoers 隔离</strong></summary>
 
 仓库 [deploy/](deploy/) 目录提供了适用于 Linux 服务账户的凭据托管脚手架（默认按专用用户 `fdu-mcp` 与安装目录 `/opt/fudan-course-mcp` 编写）：
@@ -548,6 +559,7 @@ sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
 ## 📄 许可证与致谢
 
 - 本项目基于 [MIT License](LICENSE) 开源。
+- 感谢 [Ykuang771](https://github.com/Ykuang771) 贡献 Windows 原生支持、DPAPI 凭据托管和食堂增强认证修复。
 - 校园服务接口调研与工具设计参考了以下优秀开源项目：
   - [DanXi](https://github.com/DanXi-Dev/DanXi)
   - [fdu-cli](https://github.com/sjy0630/fdu-cli)

@@ -1,14 +1,17 @@
 import json
 import re
 from datetime import date as CalendarDate
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Literal
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-TZ = ZoneInfo("Asia/Shanghai")
+try:
+    TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 COURSES = "复旦教务 · 个人课表"
 EXAMS = "复旦教务 · 我的考试"
 PERIOD_CLOCK_SOURCE = "https://jwc.fudan.edu.cn/_upload/article/files/05/6f/71ce85ec4ff09117c1a7a869de0e/e8936c95-a1c1-4aff-ad9a-500a2bd7f6a7.pdf#page=2"

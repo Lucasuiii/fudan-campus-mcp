@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import re
 import subprocess
@@ -8,11 +9,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+if sys.platform == "win32":
+    try:
+        import win32crypt
+    except ImportError:
+        win32crypt = None
+else:
+    win32crypt = None
+
 from playwright.async_api import Error as BrowserError
 
 from .parsers import SourceError
 
 ATTEMPT = "automatic-login.pending"
+WIN_CREDENTIAL_FILE = "uis-credential.dpapi"
+WIN_OTP_FILE = "uis-otp.dpapi"
 RN_HELPER = Path("/opt/fudan-course-mcp/deploy/read-rn-credential")
 ACCOUNT_SELECTOR = (
     'input[autocomplete="username"]:visible, input[name="username"]:visible, '
@@ -32,7 +43,89 @@ class Credential:
     password: str
 
 
+def win_credential(
+    root: Path,
+    action: str,
+    payload: bytes | None = None,
+    *,
+    filename: str = WIN_CREDENTIAL_FILE,
+) -> bytes | None:
+    path = root / filename
+    if action == "remove":
+        path.unlink(missing_ok=True)
+        if filename == WIN_CREDENTIAL_FILE:
+            (root / WIN_OTP_FILE).unlink(missing_ok=True)
+        return None
+    if win32crypt is None:
+        if action == "read":
+            return None
+        raise SourceError("request_failed", "当前环境缺少 pywin32，无法访问 Windows DPAPI 凭据保护。")
+    if action == "read":
+        if not path.is_file():
+            return None
+        try:
+            data = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 0)[1]
+            return data if 0 < len(data) <= 4096 else None
+        except Exception:
+            return None
+    if action == "store":
+        if payload is None:
+            raise SourceError("invalid_input", "缺少凭据内容。")
+        try:
+            encrypted = win32crypt.CryptProtectData(payload, None, None, None, None, 0)
+            temporary = root / f".{filename}.tmp"
+            temporary.write_bytes(encrypted)
+            temporary.replace(path)
+            return b""
+        except Exception:
+            raise SourceError("request_failed", "无法使用 Windows DPAPI 保存登录凭据。") from None
+    raise SourceError("invalid_input", f"不支持的凭据操作：{action}")
+
+
+def normalize_totp_secret(secret: str) -> str:
+    cleaned = re.sub(r"[\s-]+", "", str(secret or "")).upper()
+    if not cleaned or len(cleaned) > 512:
+        raise SourceError("invalid_input", "TOTP 密钥不能为空且长度不能超过 512。")
+    try:
+        decoded = base64.b32decode(cleaned + "=" * (-len(cleaned) % 8), casefold=False)
+    except (ValueError, TypeError):
+        raise SourceError("invalid_input", "TOTP 密钥不是有效的 Base32 字符串。") from None
+    if not decoded:
+        raise SourceError("invalid_input", "TOTP 密钥无效。")
+    return cleaned
+
+
+def store_otp(root: Path, secret: str) -> None:
+    if sys.platform != "win32":
+        raise SourceError("unsupported", "当前平台请按 deploy/uis-totp.md 使用 Linux 凭据助手托管 TOTP。")
+    raw_account = read_credential(root)
+    if raw_account is None:
+        raise SourceError("invalid_input", "请先运行 store-login 保存复旦 UIS 学号与密码。")
+    try:
+        account = Credential(**json.loads(raw_account))
+    except (ValueError, TypeError):
+        raise SourceError("invalid_input", "已保存的 UIS 凭据格式无效，请重新运行 store-login。") from None
+    cleaned = normalize_totp_secret(secret)
+    payload = json.dumps({"username": account.username, "secret": cleaned}).encode()
+    win_credential(root, "store", payload, filename=WIN_OTP_FILE)
+    reset_attempt(root, attempt_file="canteen-login.pending")
+
+
+def read_otp_credential(root: Path) -> bytes | None:
+    if sys.platform != "win32":
+        return None
+    return win_credential(root, "read", filename=WIN_OTP_FILE)
+
+
+def remove_otp(root: Path) -> None:
+    if sys.platform != "win32":
+        raise SourceError("unsupported", "当前平台请按 deploy/uis-totp.md 移除托管 TOTP。")
+    win_credential(root, "remove", filename=WIN_OTP_FILE)
+
+
 def keychain(root: Path, action: str, payload: bytes | None = None) -> bytes | None:
+    if sys.platform == "win32":
+        return win_credential(root, action, payload)
     helper = root / "keychain-helper"
     if sys.platform != "darwin" or not helper.is_file():
         if action == "read":
@@ -61,7 +154,7 @@ def store(root: Path, username: str, password: str) -> None:
 
 
 def read_credential(root: Path) -> bytes | None:
-    if sys.platform == "darwin":
+    if sys.platform in {"darwin", "win32"}:
         return keychain(root, "read")
     return read_rn_credential(RN_HELPER)
 

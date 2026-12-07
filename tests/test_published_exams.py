@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -27,7 +28,10 @@ class PublishedExamsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hit.fetched_at, first.fetched_at)
             download.assert_called_once()
             path = root / published_exams.CACHE_NAME
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            else:
+                self.assertTrue(path.is_file())
             self.assertIsNone(published_exams.cached_document(path, datetime.now(parsers.TZ) + timedelta(hours=7)))
 
     async def test_failed_download_creates_no_cache(self):
