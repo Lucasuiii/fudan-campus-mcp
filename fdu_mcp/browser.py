@@ -21,6 +21,7 @@ else:
     msvcrt = None
     win32crypt = None
 
+import httpx
 from bs4 import BeautifulSoup
 from playwright.async_api import Error as BrowserError, async_playwright
 
@@ -372,21 +373,35 @@ async def get_body(context, url: str, referer: str, *, xhr: bool = False) -> str
     headers = {"Cache-Control": "no-cache", "Pragma": "no-cache", "Referer": referer}
     if xhr:
         headers.update({"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"})
-    response = await context.request.get(
-        url, timeout=12000, max_redirects=0, headers=headers,
-    )
-    try:
-        if 300 <= response.status < 400:
-            target = urljoin(url, response.headers.get("location", ""))
-            if auth_url(target):
-                raise login_required()
-        check_status(response.url, response.status)
-        body = await response.text()
-        if body.lstrip().startswith("<") and auth_html(body):
-            raise login_required()
-        return body
-    finally:
-        await response.dispose()
+    if isinstance(context.request, httpx.AsyncClient):
+        if https_parts(url).hostname != urlsplit(JWGL).hostname:
+            raise SourceError("invalid_input", "教务 HTTP 会话只允许访问官方教务域名。")
+        try:
+            response = await context.request.get(url, timeout=12, follow_redirects=False, headers=headers)
+        except httpx.HTTPError:
+            raise SourceError("request_failed", "教务接口连接失败或超时。") from None
+        _check_body_response(url, str(response.url), response.status_code, response.headers)
+        body = response.text
+    else:
+        response = await context.request.get(url, timeout=12000, max_redirects=0, headers=headers)
+        try:
+            _check_body_response(url, response.url, response.status, response.headers)
+            body = await response.text()
+        finally:
+            await response.dispose()
+    if body.lstrip().startswith("<") and auth_html(body):
+        raise login_required()
+    return body
+
+
+def _check_body_response(url, received_url, status, headers):
+    if 300 <= status < 400 and auth_url(urljoin(url, headers.get("location", ""))):
+        raise login_required()
+    # The direct teaching portal can redirect to its own SSO endpoint first.
+    if (300 <= status < 400 and urlsplit(url).hostname == urlsplit(JWGL).hostname
+            and urlsplit(urljoin(url, headers.get("location", ""))).path == "/student/sso/login"):
+        raise login_required()
+    check_status(received_url, status)
 
 
 def browser_failure() -> SourceError:

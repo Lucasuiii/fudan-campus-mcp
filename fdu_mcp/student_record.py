@@ -348,10 +348,11 @@ async def _load_student_context(context, page, root):
     return base, student_id, _student_code(table), names, ordered_ids
 
 
-async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
+async def read_grades(context, root, request: live.GradesQuery, *, api_only=False) -> GradesResult:
     page = None
     try:
-        page = await context.new_page()
+        if not api_only:
+            page = await context.new_page()
         base, student_id, stu_no, names, ordered_ids = await _load_student_context(context, page, root)
         referer = base + browser.TIMETABLE_PATH
         sheet_base = base + GRADE_SHEET.format(student_id=student_id)
@@ -680,8 +681,7 @@ async def query_grades(request: live.GradesQuery) -> GradesResult:
             with browser.profile_lock() as root:
                 if not (root / "chromium").exists():
                     raise browser.login_required()
-                async with browser.browser(root) as context:
-                    return await read_grades(context, root, request)
+                return await services.read_with_jwgl_session(root, request, read_grades)
         except p.SourceError as error:
             return GradesResult(status=error.status, message=str(error), semester_id=request.semester_id)
         except (browser.BrowserError, OSError, ValueError):

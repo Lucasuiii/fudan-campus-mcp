@@ -275,9 +275,11 @@ async def syllabus_render(page, url):
     return sections, assessments, html_text(await page.content())
 
 
-async def read(context, root, request):
-    page = await context.new_page()
+async def read(context, root, request, *, api_only=False):
+    page = None
     try:
+        if not api_only:
+            page = await context.new_page()
         base = browser.configured_jwgl(browser.read_routes(root))
         if request.operation == "selected":
             table, sid, _ = await services.timetable_data(context, page, base, request.semester_id, root=root)
@@ -320,6 +322,8 @@ async def read(context, root, request):
         sections, assessments = syllabus_data(body)
         fallback = None
         if not sections and not assessments:
+            if page is None:
+                raise services.BrowserNeeded()
             sections, assessments, rendered = await syllabus_render(page, url)
             if not sections and not assessments:
                 markers = ("课程内容", "教学内容", "课程目标", "考核方式", "评分标准", "Course Content",
@@ -336,8 +340,9 @@ async def read(context, root, request):
     except (browser.BrowserError, OSError, ValueError, TimeoutError):
         return Result(status="request_failed", message="教务查询连接失败或超时。")
     finally:
-        with suppress(browser.BrowserError):
-            await page.close()
+        if page is not None:
+            with suppress(browser.BrowserError):
+                await page.close()
 
 
 async def query(request):
@@ -351,8 +356,7 @@ async def query(request):
         if active is not None:
             return active
         with browser.profile_lock() as root:
-            async with browser.browser(root) as context:
-                return await read(context, root, request)
+            return await services.read_with_jwgl_session(root, request, read)
     except parsers.SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError, TimeoutError):
