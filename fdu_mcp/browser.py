@@ -33,6 +33,7 @@ TIMETABLE_PATH = "/student/for-std/course-table"
 WEBVPN_PREFIX = re.compile(r"/https/[a-fA-F0-9]{16,256}")
 AUTH_DOMAINS = {"id.fudan.edu.cn", "uis.fudan.edu.cn"}
 AUTH_TEXT = {"请先登录", "请重新登录", "登录已过期", "会话已过期", "登录超时", "会话超时"}
+WIN_COOKIE_SNAPSHOT = "win-session-cookies.dpapi"
 
 
 class ProfileBusy(SourceError):
@@ -134,64 +135,63 @@ def clear_browser(root: Path) -> None:
     (root / "webvpn-manual-login-required").unlink(missing_ok=True)
     (root / "classroom-building-catalog.json").unlink(missing_ok=True)
     (root / "published-exams-text.json").unlink(missing_ok=True)
-    (root / "win-session-cookies.dpapi").unlink(missing_ok=True)
+    (root / WIN_COOKIE_SNAPSHOT).unlink(missing_ok=True)
     (root / ".win-session-cookies.tmp").unlink(missing_ok=True)
 
 
-def _is_fudan_cookie(cookie: dict) -> bool:
+def _is_persistent_fudan_cookie(cookie: dict, now: float) -> bool:
     domain = str(cookie.get("domain") or "").lstrip(".").lower()
-    return domain == "fudan.edu.cn" or domain.endswith(".fudan.edu.cn")
+    expires = cookie.get("expires")
+    return (domain == "fudan.edu.cn" or domain.endswith(".fudan.edu.cn")) and (
+        isinstance(expires, (int, float)) and expires > now
+    )
 
 
-def _load_win_cookies(root: Path) -> list[dict]:
+def _take_win_cookies(root: Path) -> list[dict]:
     if sys.platform != "win32" or win32crypt is None:
         return []
-    path = root / "win-session-cookies.dpapi"
-    if not path.is_file():
+    path = root / WIN_COOKIE_SNAPSHOT
+    try:
+        encrypted = path.read_bytes()
+        # Consume the snapshot before restoring it so a later crash cannot replay it again.
+        path.unlink()
+    except OSError:
         return []
     try:
-        raw = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 0)[1]
+        raw = win32crypt.CryptUnprotectData(encrypted, None, None, None, 0)[1]
         items = json.loads(raw.decode("utf-8"))
     except Exception:
         return []
     if not isinstance(items, list):
         return []
     now = time.time()
-    valid = []
-    for item in items:
-        if not isinstance(item, dict) or not _is_fudan_cookie(item):
-            continue
-        expires = item.get("expires", -1)
-        if isinstance(expires, (int, float)) and (expires == -1 or expires > now):
-            valid.append(item)
-    return valid
+    return [item for item in items if isinstance(item, dict) and _is_persistent_fudan_cookie(item, now)]
+
+
+def _cookie_key(cookie: dict) -> tuple:
+    return cookie.get("domain"), cookie.get("path"), cookie.get("name"), cookie.get("partitionKey")
 
 
 def _save_win_cookies(root: Path, cookies: list[dict]) -> None:
     if sys.platform != "win32" or win32crypt is None:
         return
     now = time.time()
-    merged: dict[tuple[str, str, str], dict] = {}
-    for item in _load_win_cookies(root):
-        key = (str(item.get("domain", "")), str(item.get("path", "/")), str(item.get("name", "")))
-        merged[key] = item
-    for item in cookies:
-        if not isinstance(item, dict) or not _is_fudan_cookie(item):
-            continue
-        expires = item.get("expires", -1)
-        if isinstance(expires, (int, float)) and (expires == -1 or expires > now):
-            key = (str(item.get("domain", "")), str(item.get("path", "/")), str(item.get("name", "")))
-            merged[key] = item
-    if not merged:
-        return
+    snapshot = root / WIN_COOKIE_SNAPSHOT
+    current = [item for item in cookies if _is_persistent_fudan_cookie(item, now)]
+    temporary = root / ".win-session-cookies.tmp"
     try:
-        payload = json.dumps(list(merged.values())).encode("utf-8")
+        snapshot.unlink(missing_ok=True)
+        if not current:
+            return
+        payload = json.dumps(current).encode("utf-8")
         encrypted = win32crypt.CryptProtectData(payload, None, None, None, None, 0)
-        temporary = root / ".win-session-cookies.tmp"
         temporary.write_bytes(encrypted)
-        temporary.replace(root / "win-session-cookies.dpapi")
+        temporary.replace(snapshot)
     except Exception:
         pass
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
 
 def prepare_browser(root: Path) -> Path:
@@ -214,10 +214,8 @@ async def browser(root: Path, *, manual: bool = False):
     if not manual and not profile.exists():
         raise login_required()
     profile = prepare_browser(root)
-    # Default to direct connection for *.fudan.edu.cn; set FDU_MCP_KEEP_PROXY=1 to keep system proxy.
-    direct = [] if os.environ.get("FDU_MCP_KEEP_PROXY") else ["--no-proxy-server"]
     args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
-            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *direct]
+            "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3"]
     async with async_playwright() as playwright:
         options = (
             {"channel": "chrome"}
@@ -229,10 +227,13 @@ async def browser(root: Path, *, manual: bool = False):
             accept_downloads=False, timezone_id="Asia/Shanghai", locale="zh-CN", **options,
         )
         try:
-            saved_cookies = _load_win_cookies(root)
+            saved_cookies = _take_win_cookies(root)
             if saved_cookies:
                 with suppress(BrowserError, ValueError):
-                    await context.add_cookies(saved_cookies)
+                    present = {_cookie_key(cookie) for cookie in await context.cookies()}
+                    missing = [cookie for cookie in saved_cookies if _cookie_key(cookie) not in present]
+                    if missing:
+                        await context.add_cookies(missing)
             if not manual:
                 # Disables browser HTTP caching for queries. The API requests also send no-cache.
                 await context.route("**/*", lambda route: route.continue_())
