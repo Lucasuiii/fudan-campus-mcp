@@ -123,8 +123,59 @@ class NoticeQuery(BaseModel):
     url: str = Field(max_length=200)
 
 
+class GradesQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["grades"]
+    semester_id: str | None = Field(default=None, pattern=r"^[0-9]{1,10}$")
+    include_rank: bool = True
+    rank_start_semester: str | None = Field(default=None, min_length=1, max_length=40)
+    rank_end_semester: str | None = Field(default=None, min_length=1, max_length=40)
+
+
+class CurriculumQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["curriculum"]
+
+
+class ElectricityQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["electricity"]
+    records_limit: StrictInt = Field(default=10, ge=0, le=100)
+    recharge_limit: StrictInt = Field(default=10, ge=0, le=50)
+
+
+class EcardBalanceQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["ecard_balance"]
+
+
+class BusQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["bus"]
+    from_campus: str | None = Field(default=None, min_length=1, max_length=40)
+    to_campus: str | None = Field(default=None, min_length=1, max_length=40)
+    holiday: bool | None = None
+    after_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class EhallAppsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["ehall_apps"]
+    keyword: str | None = Field(default=None, min_length=1, max_length=120)
+    category: str | None = Field(default=None, min_length=1, max_length=60)
+    limit: StrictInt = Field(default=30, ge=1, le=100)
+
+
 Request = (Query | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
-           | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | NoticeQuery)
+           | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | EcardBalanceQuery
+           | NoticeQuery | GradesQuery | CurriculumQuery | ElectricityQuery | BusQuery
+           | EhallAppsQuery)
 REQUEST = TypeAdapter(Request)
 
 

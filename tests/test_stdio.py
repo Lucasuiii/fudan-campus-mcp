@@ -27,7 +27,10 @@ TOOLS = {
     "fudan_jw_teaching_week": {},
     "fudan_jw_lessons": {"keyword": "虚构课程"},
     "fudan_jw_syllabus": {"lesson_id": "123"},
+    "fudan_jw_grades": {},
+    "fudan_jw_curriculum": {},
     "fudan_jw_notice_detail": {"url": "https://example.invalid/"},
+    "fudan_school_notice_detail": {"url": "https://example.invalid/"},
     "fudan_elearning_courses": {},
     "fudan_elearning_assignments": {"course_id": "123"},
     "fudan_elearning_announcements": {"course_id": "123"},
@@ -42,6 +45,9 @@ TOOLS = {
         "day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00",
         "seat": "001", "confirm": False,
     },
+    "fudan_dorm_electricity": {},
+    "fudan_bus_schedule": {},
+    "fudan_ehall_apps": {},
 }
 
 
@@ -49,16 +55,21 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
     async def test_module_filters_and_legacy_course_mode(self):
         cases = (
             (["--module", "academic"], {name for name in TOOLS if name.startswith(
-                ("fudan_jw_", "fudan_elearning_", "fudan_course_", "fudan_weekly_", "fudan_academic_"))
-            } | {"fudan_jw_notices"}),
+                ("fudan_jw_", "fudan_elearning_", "fudan_course_", "fudan_weekly_", "fudan_academic_", "fudan_school_"))
+            } | {"fudan_jw_notices", "fudan_school_notices"}),
             (["--read-only", "--module", "campus"],
-             {"fudan_classroom_availability", "fudan_library_seats", "fudan_canteen_crowd"}),
+             {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
+              "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
+              "fudan_ehall_apps"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
-            (["--read-only", "--module", "ecard"], {"fudan_ecard_transactions", "fudan_ecard_summary"}),
+            (["--read-only", "--module", "ecard"],
+             {"fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
             (["--read-only", "--module", "campus", "--ecard"],
-             {"fudan_classroom_availability", "fudan_library_seats", "fudan_canteen_crowd",
-              "fudan_ecard_transactions", "fudan_ecard_summary"}),
+             {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
+              "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
+              "fudan_ehall_apps",
+              "fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
             (["--course-only", "--student-mail"], {"fudan_weekly_timetable", "fudan_course_exams"}),
         )
         with tempfile.TemporaryDirectory() as temp:
@@ -111,7 +122,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await session.list_resources()).resources, [])
                     self.assertEqual((await session.list_prompts()).prompts, [])
                     listed = await session.list_tools()
-                    self.assertEqual({tool.name for tool in listed.tools}, TOOLS.keys() | {"fudan_jw_notices"})
+                    self.assertEqual({tool.name for tool in listed.tools},
+                                     TOOLS.keys() | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"})
                     for tool in listed.tools:
                         booking = tool.name == "fudan_library_book_seat"
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)
@@ -120,10 +132,19 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                             result = await session.call_tool(tool.name, {"since": "2042-02-30"})
                             self.assertEqual(result.structuredContent["status"], "invalid_input")
                             continue
+                        if tool.name == "fudan_library_occupancy":
+                            result = await session.call_tool(tool.name, {"keyword": "   "})
+                            self.assertEqual(result.structuredContent["status"], "invalid_input")
+                            continue
+                        if tool.name == "fudan_school_notices":
+                            result = await session.call_tool(tool.name, {})
+                            self.assertEqual(result.structuredContent["status"], "ok")
+                            self.assertTrue(result.structuredContent["sources"])
+                            continue
                         result = await session.call_tool(tool.name, TOOLS[tool.name])
                         self.assertFalse(result.isError)
                         expected = "login_required"
-                        if booking or tool.name == "fudan_jw_notice_detail":
+                        if booking or tool.name in {"fudan_jw_notice_detail", "fudan_school_notice_detail"}:
                             expected = "invalid_input"
                         self.assertEqual(result.structuredContent["status"], expected)
                         if tool.name == "fudan_classroom_availability":
