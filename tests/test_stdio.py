@@ -48,7 +48,6 @@ TOOLS = {
     "fudan_dorm_electricity": {},
     "fudan_bus_schedule": {},
     "fudan_ehall_apps": {},
-    "fudan_ehall_read": {"url": "https://example.invalid/"},
 }
 
 
@@ -61,7 +60,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             (["--read-only", "--module", "campus"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
-              "fudan_ehall_apps", "fudan_ehall_read"}),
+              "fudan_ehall_apps"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
             (["--read-only", "--module", "ecard"],
@@ -69,7 +68,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             (["--read-only", "--module", "campus", "--ecard"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
-              "fudan_ehall_apps", "fudan_ehall_read",
+              "fudan_ehall_apps",
               "fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
             (["--course-only", "--student-mail"], {"fudan_weekly_timetable", "fudan_course_exams"}),
         )
@@ -145,7 +144,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool(tool.name, TOOLS[tool.name])
                         self.assertFalse(result.isError)
                         expected = "login_required"
-                        if booking or tool.name in {"fudan_jw_notice_detail", "fudan_ehall_read", "fudan_school_notice_detail"}:
+                        if booking or tool.name in {"fudan_jw_notice_detail", "fudan_school_notice_detail"}:
                             expected = "invalid_input"
                         self.assertEqual(result.structuredContent["status"], expected)
                         if tool.name == "fudan_classroom_availability":

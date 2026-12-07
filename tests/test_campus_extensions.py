@@ -1,6 +1,8 @@
 import json
 import unittest
 
+import httpx
+
 from fdu_mcp import bus, ehall, library_occupancy, school_notices
 from fdu_mcp.parsers import SourceError
 
@@ -43,18 +45,10 @@ class CampusExtensionsTest(unittest.TestCase):
         with self.assertRaises(SourceError):
             library_occupancy.parse_occupancy(json.dumps({"code": "0", "data": []}))
 
-    def test_ehall_url_guard_and_extraction(self):
-        url, vpn = ehall.resolve_campus_url("https://ehall.fudan.edu.cn/appShow?appId=12345")
-        self.assertEqual((url, vpn), ("https://ehall.fudan.edu.cn/appShow?appId=12345", False))
-
-        vpn_url, vpn2 = ehall.resolve_campus_url("http://10.64.130.6/day.asp?b=H3", use_webvpn=True)
-        self.assertTrue(vpn2 and vpn_url.startswith("https://webvpn.fudan.edu.cn/http/"))
-
-        with self.assertRaises(SourceError):
-            ehall.resolve_campus_url("https://example.com/test")
-
+    def test_ehall_app_extraction(self):
         apps = ehall.extract_ehall_apps(
-            '<a href="/appShow?appId=9999">奖学金申请</a>',
+            '<a href="/appShow?appId=9999">奖学金申请</a>'
+            '<a href="https://example.invalid/appShow?appId=8888">外部应用链接</a>',
             "https://ehall.fudan.edu.cn/",
             [{"url": "https://ehall.fudan.edu.cn/api/apps", "data": [
                 {"appId": "10001", "serviceName": "本科体测预约", "deptName": "体育教学部", "categoryName": "教学服务"},
@@ -63,16 +57,6 @@ class CampusExtensionsTest(unittest.TestCase):
         self.assertEqual(len(apps), 2)
         matched = ehall.filter_ehall_apps(apps, keyword="体测")
         self.assertEqual((len(matched), matched[0].department), (1, "体育教学部"))
-
-        page = ehall.extract_page(
-            "<html><head><title>测试页</title></head><body><table><tr><th>项目</th><th>值</th></tr><tr><td>状态</td><td>正常</td></tr></table></body></html>",
-            "https://ehall.fudan.edu.cn/test",
-            "测试页",
-            [{"url": "https://ehall.fudan.edu.cn/api", "data": {"token": "secret", "status": "ok"}}],
-        )
-        self.assertEqual(page.status, "ok")
-        self.assertEqual(len(page.tables), 1)
-        self.assertNotIn("token", page.api_data[0].data)
 
     def test_school_notices_sources_and_parsing(self):
         self.assertEqual(school_notices.find_source("未来信息").id, "fit")
@@ -94,12 +78,49 @@ class CampusExtensionsTest(unittest.TestCase):
             <html><head><title>测试通知 - 复旦大学</title></head><body>
             <h1 class="arti_title">关于期末安排的通知</h1>
             <div class="arti_metas">发布日期：2026-12-05</div>
-            <div class="wp_articlecontent"><p>请各位同学按时参加考试，具体见附件说明文档。</p><a href="/files/plan.pdf">考试安排表</a></div>
+            <div class="wp_articlecontent"><p>请各位同学按时参加考试，具体见附件说明文档。</p><a href="/files/plan.pdf">考试安排表</a><a href="https://example.invalid/extra.pdf">外部附件</a></div>
             </body></html>
             """,
             "https://gs.fudan.edu.cn/2026/1205/page.htm",
         )
         self.assertEqual((detail.status, detail.date, len(detail.attachments)), ("ok", "2026-12-05", 1))
+
+
+class SchoolNoticeRequestTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_follows_same_source_https_redirects(self):
+        urls = []
+
+        def respond(request):
+            urls.append(str(request.url))
+            if request.url.path == "/old":
+                return httpx.Response(302, headers={"Location": "/article"})
+            return httpx.Response(200, text="<h1>复旦通知</h1>")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            response = await school_notices._fetch_notice(client, "https://gs.fudan.edu.cn/old")
+            self.assertEqual(response.status_code, 200)
+            for url in (
+                "http://gs.fudan.edu.cn/old",
+                "https://gs.fudan.edu.cn:8443/old",
+                "https://ehall.fudan.edu.cn/old",
+            ):
+                with self.subTest(url=url), self.assertRaises(SourceError) as error:
+                    await school_notices._fetch_notice(client, url)
+                self.assertEqual(error.exception.status, "invalid_input")
+        self.assertEqual(urls, ["https://gs.fudan.edu.cn/old", "https://gs.fudan.edu.cn/article"])
+
+    async def test_redirect_to_another_host_is_never_requested(self):
+        urls = []
+
+        def respond(request):
+            urls.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "https://example.invalid/article"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with self.assertRaises(SourceError) as error:
+                await school_notices._fetch_notice(client, "https://gs.fudan.edu.cn/old")
+        self.assertEqual(error.exception.status, "request_failed")
+        self.assertEqual(urls, ["https://gs.fudan.edu.cn/old"])
 
 
 if __name__ == "__main__":

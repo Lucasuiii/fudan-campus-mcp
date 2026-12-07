@@ -2,14 +2,14 @@
 import json
 import re
 from contextlib import suppress
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import browser, credentials, live, parsers as p, services
+from . import browser, live, parsers as p, services
 
 GRADE_SHEET = "/student/for-std/grade/sheet/info/{student_id}"
 GPA_INDEX = "/student/for-std/grade/my-gpa/search-index/{student_id}"
@@ -169,13 +169,11 @@ def parse_gpa_rank(body: str, student_number: str | None) -> GpaRank | None:
     rows = data.get("data")
     if not isinstance(rows, list):
         return None
-    me = None
-    if student_number:
-        me = next((r for r in rows if isinstance(r, dict) and str(r.get("code") or "").strip() == student_number), None)
-    if me is None and len(rows) == 1 and isinstance(rows[0], dict):
-        me = rows[0]
+    if not student_number:
+        return None
+    me = next((row for row in rows if isinstance(row, dict) and _student_code(row) == student_number), None)
     if me is None:
-        return GpaRank(total=len(rows)) if rows else None
+        return None
     ranking_num = _num(me.get("ranking"))
     return GpaRank(
         gpa=_num(me.get("gpa")),
@@ -243,7 +241,10 @@ def _match_term_date(
 ) -> str | None:
     cleaned = spec.strip()
     if DATE_RE.fullmatch(cleaned):
-        return cleaned
+        try:
+            return date.fromisoformat(cleaned).isoformat()
+        except ValueError:
+            return None
     candidate_label = semester_names.get(cleaned, cleaned)
     norm_target = _norm_term_label(candidate_label)
     attr = "start_date" if bound == "start" else "end_date"
@@ -313,14 +314,10 @@ def merge_gpa_ranks(
     )
 
 
-def _student_number(root, table: dict) -> str | None:
-    code = _text(str(table.get("code"))) if table.get("code") is not None else None
-    if code:
-        return code
-    raw = credentials.read_credential(root)
-    if raw:
-        with suppress(ValueError, TypeError):
-            return _text(json.loads(raw).get("username"))
+def _student_code(record: dict) -> str | None:
+    code = record.get("code")
+    if type(code) in (int, str):
+        return str(code).strip() or None
     return None
 
 
@@ -348,7 +345,7 @@ async def _load_student_context(context, page, root):
     body = await browser.get_body(context, f"{url}/semester/{semester_id}/print-data", url)
     table = p.student_table(body)
     student_id = p.student_id(table)
-    return base, student_id, _student_number(root, table), names, ordered_ids
+    return base, student_id, _student_code(table), names, ordered_ids
 
 
 async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
@@ -376,7 +373,7 @@ async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
         overall_gpa, overall_credits = weighted_gpa(all_courses)
 
         rank = None
-        if request.include_rank:
+        if request.include_rank and stu_no:
             idx_url = base + GPA_INDEX.format(student_id=student_id)
             idx_meta = None
             with suppress(p.SourceError, browser.BrowserError, OSError, ValueError):
@@ -392,7 +389,10 @@ async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
                 grade_val = idx_meta["grade"]
                 dept_val = idx_meta["department_id"]
                 major_val = idx_meta["major_id"]
-                if grade_val and dept_val:
+                rank_range_available = (
+                    not request.semester_id or start_date is not None or end_date is not None
+                )
+                if grade_val and dept_val and rank_range_available:
                     base_params: list[tuple[str, str]] = [
                         ("studentAssoc", student_id),
                         ("grade", grade_val),
@@ -419,9 +419,12 @@ async def read_grades(context, root, request: live.GradesQuery) -> GradesResult:
                         start_date=start_date, end_date=end_date, terms=terms,
                     )
 
+        message = "已查询个人成绩。" if semesters else "教务系统暂无已公布的成绩记录。"
+        if request.include_rank and rank is None:
+            message += "暂未取得可核对归属及统计区间的官方 GPA 或排名。"
         return GradesResult(
             status="ok" if semesters else "empty",
-            message="查询成功。" if semesters else "教务系统暂无已公布的成绩记录。",
+            message=message,
             fetched_at=datetime.now(p.TZ),
             semester_id=request.semester_id,
             weighted_gpa=overall_gpa,

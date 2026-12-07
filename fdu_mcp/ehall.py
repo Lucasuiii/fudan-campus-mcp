@@ -1,4 +1,4 @@
-"""Read-only Fudan eHall app discovery and generic *.fudan.edu.cn page reader."""
+"""Read-only Fudan eHall application catalog."""
 import asyncio
 import json
 import re
@@ -8,27 +8,18 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
-try:
-    from cryptography.hazmat.decrepit.ciphers.modes import CFB as _CFB
-except ImportError:
-    from cryptography.hazmat.primitives.ciphers.modes import CFB as _CFB
 from pydantic import BaseModel
 
-from . import browser, credentials, live, parsers as p, webvpn
+from . import browser, credentials, live, parsers as p
 
 EHALL_HOME = "https://ehall.fudan.edu.cn/"
+EHALL_HOST = "ehall.fudan.edu.cn"
 EHALL_ATTEMPT = "ehall-login.pending"
-WEBVPN_HOST = "webvpn.fudan.edu.cn"
-WEBVPN_KEY = b"wrdvpnisthebest!"
-_HOST_ENC_CACHE: dict[str, str] = {}
 NAV_JUNK = re.compile(
     r"^(首页|登录|退出|注销|帮助|更多|返回|全部|上一页|下一页|查看详情|个人中心|消息中心|待办|我的收藏|english|中文)$",
     re.I,
 )
 BAD_PATH = re.compile(r"(?:/login|/logout|\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?))(?:\?|$)", re.I)
-CAMPUS_IP = re.compile(r"^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
-SECRET_KEY = re.compile(r"(?:^|_|-)(?:token|secret|password|passwd|cookie|session|ticket|csrf|auth)(?:$|_|-)", re.I)
 
 
 class EhallApp(BaseModel):
@@ -40,21 +31,6 @@ class EhallApp(BaseModel):
     description: str | None = None
 
 
-class PageTable(BaseModel):
-    headers: list[str]
-    rows: list[list[str]]
-
-
-class PageLink(BaseModel):
-    text: str
-    url: str
-
-
-class ApiPayload(BaseModel):
-    url: str
-    data: Any
-
-
 class AppsResult(BaseModel):
     status: p.Status
     message: str
@@ -62,20 +38,6 @@ class AppsResult(BaseModel):
     fetched_at: datetime | None = None
     total: int | None = None
     apps: list[EhallApp] | None = None
-
-
-class PageResult(BaseModel):
-    status: p.Status
-    message: str
-    source: str = EHALL_HOME
-    fetched_at: datetime | None = None
-    url: str | None = None
-    title: str | None = None
-    text: str | None = None
-    truncated: bool = False
-    tables: list[PageTable] | None = None
-    links: list[PageLink] | None = None
-    api_data: list[ApiPayload] | None = None
 
 
 def _is_fudan_host(host: str | None) -> bool:
@@ -105,47 +67,6 @@ def resolve_fudan_url(raw: str | None, base: str) -> str | None:
         return parts._replace(fragment="").geturl()
     except ValueError:
         return None
-
-
-def _encrypt_webvpn_host(host: str) -> str:
-    cached = _HOST_ENC_CACHE.get(host)
-    if cached:
-        return cached
-    pad_len = (16 - len(host) % 16) % 16
-    padded = (host + "0" * pad_len).encode("utf-8")
-    cipher = Cipher(algorithms.AES(WEBVPN_KEY), _CFB(WEBVPN_KEY))
-    enc = cipher.encryptor()
-    encrypted = enc.update(padded) + enc.finalize()
-    out = WEBVPN_KEY.hex() + encrypted.hex()[: len(host) * 2]
-    _HOST_ENC_CACHE[host] = out
-    return out
-
-
-def to_webvpn_url(url: str) -> str:
-    parts = urlsplit(url)
-    scheme = parts.scheme
-    segment = f"{scheme}-{parts.port}" if parts.port else scheme
-    host = parts.hostname or ""
-    path = parts.path or "/"
-    query = f"?{parts.query}" if parts.query else ""
-    return f"https://{WEBVPN_HOST}/{segment}/{_encrypt_webvpn_host(host)}{path}{query}"
-
-
-def resolve_campus_url(raw: str, *, use_webvpn: bool = False) -> tuple[str, bool]:
-    parts = urlsplit(raw.strip())
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise p.SourceError("invalid_input", "只支持有效的 http / https 网址。")
-    if parts.username or parts.password:
-        raise p.SourceError("invalid_input", "网址中不能包含用户名或密码。")
-    if parts.hostname == WEBVPN_HOST:
-        return parts.geturl(), True
-    if use_webvpn:
-        if not _is_fudan_host(parts.hostname) and not CAMPUS_IP.fullmatch(parts.hostname):
-            raise p.SourceError("invalid_input", "仅允许读取复旦网站（*.fudan.edu.cn）或校园内网（10.x.x.x）页面。")
-        return to_webvpn_url(parts.geturl()), True
-    if not _is_fudan_host(parts.hostname):
-        raise p.SourceError("invalid_input", "仅允许读取复旦网站（*.fudan.edu.cn）页面；内网地址请传 webvpn=true。")
-    return parts.geturl(), False
 
 
 def _apps_from_json(data: Any, base: str, out: list[EhallApp], depth: int = 0) -> None:
@@ -230,120 +151,17 @@ def filter_ehall_apps(apps: list[EhallApp], keyword: str | None = None,
     return out
 
 
-def _trim_json(value: Any, depth: int = 0) -> Any:
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return value[:400] + "…" if len(value) > 400 else value
-    if depth >= 5:
-        return "…"
-    if isinstance(value, list):
-        head = [_trim_json(x, depth + 1) for x in value[:25]]
-        if len(value) > 25:
-            head.append(f"…（共 {len(value)} 项）")
-        return head
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        count = 0
-        for k, v in value.items():
-            ks = str(k)
-            if SECRET_KEY.search(ks):
-                continue
-            count += 1
-            if count > 35:
-                out["…"] = "其余字段已省略"
-                break
-            out[ks] = _trim_json(v, depth + 1)
-        return out
-    return None
+def _is_catalog_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "https" and parts.hostname == EHALL_HOST and parts.port in (None, 443)
 
 
-def extract_page(html: str, url: str, page_title: str, api_responses: list[dict[str, Any]],
-                 *, max_chars: int = 12000) -> PageResult:
-    soup = BeautifulSoup(html, "html.parser")
-    title = _str(page_title) or _str(soup.title.string if soup.title else None)
-    if not title:
-        h1 = soup.find("h1")
-        title = _str(h1.get_text(" ", strip=True)) if h1 else None
-    for tag in soup.select("script, style, noscript, svg, template"):
-        tag.decompose()
-
-    tables: list[PageTable] = []
-    for tbl in soup.find_all("table")[:20]:
-        all_rows: list[list[str]] = []
-        trs = tbl.find_all("tr")[:81]
-        for tr in trs:
-            cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"], recursive=False)]
-            if any(cells):
-                all_rows.append(cells)
-        if not all_rows:
-            continue
-        first_is_header = bool(trs and trs[0].find("th", recursive=False)) or len(all_rows) > 1
-        headers = all_rows[0] if first_is_header else []
-        rows = all_rows[1:80] if first_is_header else all_rows[:80]
-        if len(headers) + len(rows) >= 2:
-            tables.append(PageTable(headers=headers, rows=rows))
-
-    seen_links: set[str] = set()
-    links: list[PageLink] = []
-    base_no_hash = url.split("#")[0]
-    for a in soup.select("a[href]"):
-        if len(links) >= 40:
-            break
-        full = resolve_fudan_url(a.get("href"), url)
-        if not full or full == base_no_hash or full in seen_links:
-            continue
-        label = _str(a.get_text(" ", strip=True) or a.get("title"))
-        if not label or len(label) < 2:
-            continue
-        seen_links.add(full)
-        links.append(PageLink(text=label[:80], url=full))
-
-    for br in soup.find_all("br"):
-        br.replace_with("\n")
-    for block in soup.select("p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, dt, dd"):
-        block.append("\n")
-    body_el = soup.body or soup
-    raw_lines = [" ".join(line.split()) for line in body_el.get_text().splitlines()]
-    raw_text = "\n".join(line for line in raw_lines if line)
-    truncated = len(raw_text) > max_chars
-    text = raw_text[:max_chars] if truncated else raw_text
-
-    api_data: list[ApiPayload] = []
-    budget = 12000
-    for item in api_responses:
-        if budget <= 0:
-            break
-        trimmed = _trim_json(item.get("data"))
-        encoded_len = len(json.dumps(trimmed, ensure_ascii=False))
-        if encoded_len <= 2:
-            continue
-        if encoded_len > budget and api_data:
-            continue
-        api_data.append(ApiPayload(url=str(item.get("url", "")), data=trimmed))
-        budget -= encoded_len
-
-    return PageResult(
-        status="ok",
-        message="已只读提取页面内容。",
-        source=url,
-        fetched_at=datetime.now(p.TZ),
-        url=url,
-        title=title,
-        text=text,
-        truncated=truncated,
-        tables=tables,
-        links=links,
-        api_data=api_data or None,
-    )
-
-
-async def _inspect_page(context, root, target_url: str, *, wait_seconds: int = 3, max_api: int = 20):
+async def _inspect_catalog(context, root) -> tuple[str, str, list[dict[str, Any]]]:
     page = await context.new_page()
     api_responses: list[dict[str, Any]] = []
 
     async def on_response(response):
-        if len(api_responses) >= max_api:
+        if len(api_responses) >= 25:
             return
         try:
             if response.request.method != "GET" or response.status != 200:
@@ -351,8 +169,7 @@ async def _inspect_page(context, root, target_url: str, *, wait_seconds: int = 3
             ctype = (response.headers.get("content-type") or "").lower()
             if "json" not in ctype:
                 return
-            host = urlsplit(response.url).hostname
-            if not _is_fudan_host(host):
+            if not _is_catalog_url(response.url):
                 return
             text = await response.text()
             if len(text) <= 300_000:
@@ -363,7 +180,7 @@ async def _inspect_page(context, root, target_url: str, *, wait_seconds: int = 3
 
     page.on("response", lambda resp: asyncio.create_task(on_response(resp)))
     try:
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+        await page.goto(EHALL_HOME, wait_until="domcontentloaded", timeout=25000)
         submitted = False
         loop = asyncio.get_running_loop()
         auth_until = loop.time() + 24
@@ -388,15 +205,16 @@ async def _inspect_page(context, root, target_url: str, *, wait_seconds: int = 3
             if browser.auth_url(page.url):
                 raise browser.login_required()
 
-        await page.wait_for_timeout(max(1, wait_seconds) * 1000)
+        await page.wait_for_timeout(4000)
         final_url = page.url
-        if not _is_fudan_host(urlsplit(final_url).hostname):
-            raise p.SourceError("invalid_input", "页面跳转到了复旦以外的域名，已停止读取。")
-        html = await page.content()
-        if browser.auth_url(final_url) or browser.auth_html(html):
+        if browser.auth_url(final_url):
             raise browser.login_required()
-        title = await page.title()
-        return final_url, title, html, api_responses
+        if not _is_catalog_url(final_url):
+            raise p.SourceError("request_failed", "eHall 跳转到了应用目录以外的站点。")
+        html = await page.content()
+        if browser.auth_html(html):
+            raise browser.login_required()
+        return final_url, html, api_responses
     finally:
         with suppress(browser.BrowserError):
             await page.close()
@@ -404,7 +222,7 @@ async def _inspect_page(context, root, target_url: str, *, wait_seconds: int = 3
 
 async def read_apps(context, root, request: live.EhallAppsQuery) -> AppsResult:
     try:
-        final_url, _, html, api_responses = await _inspect_page(context, root, EHALL_HOME, wait_seconds=4, max_api=25)
+        final_url, html, api_responses = await _inspect_catalog(context, root)
         all_apps = extract_ehall_apps(html, final_url, api_responses)
         filtered = filter_ehall_apps(all_apps, request.keyword, request.category, request.limit)
         return AppsResult(
@@ -421,21 +239,6 @@ async def read_apps(context, root, request: live.EhallAppsQuery) -> AppsResult:
         return AppsResult(status="request_failed", message="eHall 服务大厅连接失败或超时。")
 
 
-async def read_page(context, root, request: live.EhallReadQuery) -> PageResult:
-    try:
-        target_url, via_vpn = resolve_campus_url(request.url, use_webvpn=request.webvpn)
-        if via_vpn:
-            await webvpn.restore_vpn(context, root)
-        final_url, title, html, api_responses = await _inspect_page(
-            context, root, target_url, wait_seconds=request.wait_seconds, max_api=15,
-        )
-        return extract_page(html, final_url, title, api_responses, max_chars=request.max_chars)
-    except p.SourceError as error:
-        return PageResult(status=error.status, message=str(error))
-    except (browser.BrowserError, OSError, ValueError):
-        return PageResult(status="request_failed", message="校内页面只读抓取连接失败或超时。")
-
-
 async def query_apps(request: live.EhallAppsQuery) -> AppsResult:
     try:
         shared = await live.relay(browser.state_dir(), request, AppsResult)
@@ -450,20 +253,3 @@ async def query_apps(request: live.EhallAppsQuery) -> AppsResult:
         return AppsResult(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, ValueError):
         return AppsResult(status="request_failed", message="eHall 服务大厅连接失败或超时。")
-
-
-async def query_page(request: live.EhallReadQuery) -> PageResult:
-    try:
-        resolve_campus_url(request.url, use_webvpn=request.webvpn)
-        shared = await live.relay(browser.state_dir(), request, PageResult)
-        if shared is not None:
-            return shared
-        with browser.profile_lock() as root:
-            if not (root / "chromium").exists():
-                raise browser.login_required()
-            async with browser.browser(root) as context:
-                return await read_page(context, root, request)
-    except p.SourceError as error:
-        return PageResult(status=error.status, message=str(error))
-    except (browser.BrowserError, OSError, ValueError):
-        return PageResult(status="request_failed", message="校内页面只读抓取连接失败或超时。")

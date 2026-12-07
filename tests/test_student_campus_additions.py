@@ -39,6 +39,12 @@ class StudentRecordTest(unittest.TestCase):
         self.assertIsNotNone(rank)
         self.assertEqual((rank.gpa, rank.ranking, rank.total, rank.major), (3.85, 3, 2, "电子信息"))
 
+    def test_gpa_rank_requires_an_exact_student_match(self):
+        body = json.dumps({"data": [{"code": "student-b", "gpa": 3.85, "ranking": 1}]})
+        self.assertIsNone(student_record.parse_gpa_rank(body, "student-a"))
+        self.assertIsNone(student_record.parse_gpa_rank(body, None))
+        self.assertEqual(student_record.parse_gpa_rank(body, "student-b").ranking, 1)
+
     def test_parse_gpa_index_and_major_range_merge(self):
         html = """
         <form id="search-form">
@@ -85,6 +91,9 @@ class StudentRecordTest(unittest.TestCase):
         with self.assertRaises(SourceError) as ctx:
             student_record.resolve_rank_dates(meta["terms"], names, None, "2026-03-01", "2026-01-10")
         self.assertEqual(ctx.exception.status, "invalid_input")
+        with self.assertRaises(SourceError) as error:
+            student_record.resolve_rank_dates(meta["terms"], names, None, "2026-02-30", None)
+        self.assertEqual(error.exception.status, "invalid_input")
         # Unknown explicit semester raises invalid_input
         with self.assertRaises(SourceError) as ctx2:
             student_record.resolve_rank_dates(meta["terms"], names, None, "不存在学期", None)

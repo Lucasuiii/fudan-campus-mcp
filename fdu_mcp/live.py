@@ -172,20 +172,10 @@ class EhallAppsQuery(BaseModel):
     limit: StrictInt = Field(default=30, ge=1, le=100)
 
 
-class EhallReadQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    source: Literal["ehall_read"]
-    url: str = Field(min_length=8, max_length=500)
-    webvpn: bool = False
-    wait_seconds: StrictInt = Field(default=3, ge=1, le=15)
-    max_chars: StrictInt = Field(default=12000, ge=1000, le=50000)
-
-
 Request = (Query | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
            | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | EcardBalanceQuery
            | NoticeQuery | GradesQuery | CurriculumQuery | ElectricityQuery | BusQuery
-           | EhallAppsQuery | EhallReadQuery)
+           | EhallAppsQuery)
 REQUEST = TypeAdapter(Request)
 
 

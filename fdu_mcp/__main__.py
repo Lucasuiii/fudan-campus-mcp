@@ -141,22 +141,9 @@ async def fudan_ehall_apps(
     category: Annotated[str, Field(min_length=1, max_length=60, description="可选应用分类筛选。")] | None = None,
     limit: Annotated[StrictInt, Field(ge=1, le=100)] = 30,
 ) -> ehall.AppsResult:
-    """只读搜索复旦网上办事服务大厅（ehall.fudan.edu.cn）服务与应用入口，找到链接后可用 fudan_ehall_read 查看内容。"""
+    """只读搜索复旦网上办事服务大厅（ehall.fudan.edu.cn）服务与应用入口。"""
     return await ehall.query_apps(live.EhallAppsQuery(
         source="ehall_apps", keyword=keyword, category=category, limit=limit,
-    ))
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_ehall_read(
-    url: Annotated[str, Field(min_length=8, max_length=500, description="复旦校内页面 URL（*.fudan.edu.cn，内网 10.x.x.x 需设 webvpn=true）。")],
-    webvpn: StrictBool = False,
-    wait_seconds: Annotated[StrictInt, Field(ge=1, le=15)] = 3,
-    max_chars: Annotated[StrictInt, Field(ge=1000, le=50000)] = 12000,
-) -> ehall.PageResult:
-    """通用只读查看任意复旦校内页面，自动提取标题、正文、表格、站内链接及只读 GET JSON 数据。只看，不点击不提交。"""
-    return await ehall.query_page(live.EhallReadQuery(
-        source="ehall_read", url=url, webvpn=webvpn, wait_seconds=wait_seconds, max_chars=max_chars,
     ))
 
 
@@ -172,7 +159,7 @@ async def fudan_school_notices(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_school_notice_detail(
-    url: Annotated[str, Field(min_length=8, max_length=500, description="复旦官网通知文章链接（*.fudan.edu.cn）。")],
+    url: Annotated[str, Field(min_length=8, max_length=500, description="支持来源中的 HTTPS 通知文章链接，可先通过 fudan_school_notices 查询。")],
 ) -> school_notices.DetailResult:
     """免登录读取复旦各部门与院系官网通知正文、发布日期与附件链接。"""
     return await school_notices.query_detail(url=url)
@@ -389,7 +376,7 @@ TOOL_MODULES = {
     "campus": (
         fudan_classroom_availability, fudan_library_seats, fudan_library_book_seat,
         fudan_library_occupancy, fudan_canteen_crowd, fudan_dorm_electricity, fudan_bus_schedule,
-        fudan_ehall_apps, fudan_ehall_read,
+        fudan_ehall_apps,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard_transactions, fudan_ecard_summary, fudan_ecard_balance),
@@ -479,8 +466,6 @@ async def login(webvpn: bool, library_login: bool = False, canteen_login: bool =
                     return await bus.read(context, root, request)
                 if isinstance(request, live.EhallAppsQuery):
                     return await ehall.read_apps(context, root, request)
-                if isinstance(request, live.EhallReadQuery):
-                    return await ehall.read_page(context, root, request)
                 if isinstance(request, live.GradesQuery):
                     return await student_record.read_grades(context, root, request)
                 if isinstance(request, live.CurriculumQuery):

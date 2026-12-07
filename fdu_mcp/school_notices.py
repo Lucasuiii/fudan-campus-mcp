@@ -113,6 +113,8 @@ SOURCES: tuple[NoticeSource, ...] = (
     _src("sfms", "法医学与法庭科学学院", "https://sfms.fudan.edu.cn/51779/list.htm", "院系"),
 )
 
+SOURCE_HOSTS = frozenset(urlsplit(source.url).hostname for source in SOURCES)
+
 ALIASES = {
     "国交处": "fao", "国际交流处": "fao", "研院": "gs", "经院": "econ", "计院": "ai",
     "计算机": "ai", "计算机学院": "ai", "未来信息": "fit", "信息学院": "fit",
@@ -143,12 +145,42 @@ def _clean(text: str | None) -> str:
     return " ".join((text or "").split())
 
 
-def _is_fudan_url(url: str) -> bool:
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    return parts.scheme in ("http", "https") and not parts.username and not parts.password and (
-        host == "fudan.edu.cn" or host.endswith(".fudan.edu.cn")
-    )
+def _source_host(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if (
+            parts.scheme == "https"
+            and host in SOURCE_HOSTS
+            and parts.netloc.lower() in (host, f"{host}:443")
+        ):
+            return host
+    except ValueError:
+        pass
+    return None
+
+
+def _source_link(base: str, href: str) -> str | None:
+    try:
+        url = urljoin(base, href.strip()).split("#", 1)[0]
+    except ValueError:
+        return None
+    return url if _source_host(url) else None
+
+
+async def _fetch_notice(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    source_host = _source_host(url)
+    if source_host is None:
+        raise p.SourceError("invalid_input", "仅支持来源清单中的 HTTPS 通知链接。")
+    for _ in range(6):
+        resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=False)
+        if not resp.has_redirect_location:
+            return resp
+        next_url = _source_link(str(resp.url), resp.headers["location"])
+        if next_url is None or _source_host(next_url) != source_host:
+            raise p.SourceError("request_failed", "通知网站跳转到了其他站点，已停止读取。")
+        url = next_url
+    raise p.SourceError("request_failed", "通知网站的重定向次数过多。")
 
 
 def _valid_iso(year: int, month: int, day: int) -> str | None:
@@ -192,8 +224,8 @@ def parse_notice_list(html: str, page_url: str) -> list[NoticeItem]:
         row_hrefs = {x.get("href") for x in row.select("a[href]") if x.get("href")}
         if len(row_hrefs) != 1:
             continue
-        full = urljoin(page_url, href.strip()).split("#")[0]
-        if full == base_no_hash or not _is_fudan_url(full) or FILE_RE.search(urlsplit(full).path):
+        full = _source_link(page_url, href)
+        if not full or full == base_no_hash or FILE_RE.search(urlsplit(full).path):
             continue
         title = _clean(a.get("title") or a.get_text(" ", strip=True))
         title = FULL_DATE_RE.sub("", title).strip()
@@ -239,8 +271,8 @@ def parse_notice_detail(html: str, page_url: str) -> DetailResult:
     def add_att(raw_url: str | None, name: str):
         if not raw_url:
             return
-        full = urljoin(page_url, raw_url.strip())
-        if FILE_RE.search(urlsplit(full).path) and full not in seen_att:
+        full = _source_link(page_url, raw_url)
+        if full and _source_host(full) == _source_host(page_url) and FILE_RE.search(urlsplit(full).path) and full not in seen_att:
             seen_att.add(full)
             label = _clean(name) or urlsplit(full).path.rsplit("/", 1)[-1] or "附件"
             attachments.append(Attachment(name=label, url=full))
@@ -298,9 +330,9 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             sources=list(SOURCES),
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(matched.url, headers={"User-Agent": "Mozilla/5.0"})
-        if resp.status_code >= 400:
+        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+            resp = await _fetch_notice(client, matched.url)
+        if not resp.is_success:
             return ListResult(
                 status="request_failed",
                 message=f"{matched.name}官网返回 HTTP {resp.status_code}（部分站点可能限校园网访问）。",
@@ -319,20 +351,20 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             matched_source=matched,
             items=items,
         )
+    except p.SourceError as error:
+        return ListResult(status=error.status, message=str(error), matched_source=matched)
     except (httpx.HTTPError, OSError, ValueError):
         return ListResult(status="request_failed", message=f"{matched.name}官网连接失败或超时。", matched_source=matched)
 
 
 async def query_detail(url: str) -> DetailResult:
-    if not _is_fudan_url(url.strip()):
-        return DetailResult(status="invalid_input", message="仅支持读取复旦官网（*.fudan.edu.cn）通知链接。")
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(url.strip(), headers={"User-Agent": "Mozilla/5.0"})
-        if not _is_fudan_url(str(resp.url)):
-            return DetailResult(status="invalid_input", message="链接跳转到了复旦以外的域名，已停止读取。")
-        if resp.status_code >= 400:
+        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+            resp = await _fetch_notice(client, url.strip())
+        if not resp.is_success:
             return DetailResult(status="request_failed", message=f"通知页面返回 HTTP {resp.status_code}。")
         return parse_notice_detail(resp.text, str(resp.url))
+    except p.SourceError as error:
+        return DetailResult(status=error.status, message=str(error))
     except (httpx.HTTPError, OSError, ValueError):
         return DetailResult(status="request_failed", message="通知正文连接失败或超时。")
