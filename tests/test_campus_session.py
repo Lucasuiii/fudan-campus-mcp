@@ -44,3 +44,36 @@ class CampusReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.electricity.surplus_kwh, 18)
         transport.get.assert_awaited_once()
+
+
+class CampusCacheTest(unittest.IsolatedAsyncioTestCase):
+    async def test_one_service_reauth_keeps_the_other_service_in_memory(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from time import monotonic
+        from unittest.mock import MagicMock
+
+        from fdu_mcp import browser
+
+        cookie = {"domain": "zlapp.fudan.edu.cn", "expires": -1}
+        api = SimpleNamespace(dispose=AsyncMock(), storage_state=AsyncMock(return_value={"cookies": [cookie]}))
+        pw = MagicMock()
+        pw.return_value.__aenter__.return_value = SimpleNamespace(request=SimpleNamespace(new_context=AsyncMock(return_value=api)))
+        launch = MagicMock()
+        launch.return_value.__aenter__.return_value = SimpleNamespace(add_cookies=AsyncMock())
+        reader = AsyncMock(side_effect=[campus_session.BrowserNeeded(), SimpleNamespace(status="login_required"),
+                                        SimpleNamespace(status="ok")])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile = root / "chromium"
+            profile.mkdir()
+            stat = profile.stat()
+            session = campus_session.Session((root, stat.st_dev, stat.st_ino), monotonic()+60, [cookie])
+            with (patch.object(campus_session, "_session", session),
+                  patch.object(campus_session, "async_playwright", pw),
+                  patch.object(browser, "browser", launch)):
+                failed = await campus_session.read(root, None, reader)
+                self.assertEqual(failed.status, "login_required")
+                restored = await campus_session.read(root, None, reader)
+                self.assertEqual(restored.status, "ok")
+                launch.assert_called_once()

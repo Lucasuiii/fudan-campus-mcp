@@ -59,12 +59,17 @@ async def read(root, request, reader):
                 finally:
                     await client.dispose()
 
-    _session = None
+    if not cookies:
+        _session = None
     async with browser.browser(root) as context:
+        if cookies:
+            with suppress(browser.BrowserError):
+                await context.add_cookies(cookies)
         result = await reader(context, root, request)
         if result.status in {"ok", "empty", "partial"}:
             with suppress(browser.BrowserError, KeyError, TypeError, ValueError):
                 cookies = _cookies(await context.cookies())
                 if cookies:
-                    _session = Session(key, monotonic() + SESSION_TTL, cookies)
+                    deadline = saved.deadline if _session is saved and saved is not None else monotonic() + SESSION_TTL
+                    _session = Session(key, deadline, cookies)
         return result
