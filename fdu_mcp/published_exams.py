@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from . import parsers as p
-from .webvpn import save_private_json
+from .forum_vpn import save_private_json
 
 SOURCE = "复旦大学 · 本科生课程表（公开排考）"
 AUTUMN_2026_PDF = (

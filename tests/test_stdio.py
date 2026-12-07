@@ -15,6 +15,8 @@ from pathlib import Path
 from fdu_mcp import browser
 temporary_state = Path(sys.argv[1])
 browser.state_dir = lambda: temporary_state
+os.environ.pop("FDU_FORUM_CLI", None)
+os.environ.pop("FDU_FORUM_CONNECTION", None)
 from fdu_mcp.__main__ import main
 sys.argv[1:] = ['serve', *sys.argv[2:]]
 main()
@@ -40,6 +42,9 @@ TOOLS = {
     "fudan_weekly_timetable": {"week": 1},
     "fudan_course_exams": {},
     "fudan_classroom_availability": {"day": "2042-09-08", "building": "三教", "start_period": 1},
+    "fudan_forum_latest": {},
+    "fudan_forum_search": {"keyword": "虚构关键词"},
+    "fudan_forum_thread": {"hole_id": 123},
     "fudan_library_seats": {"day": "2042-09-08"},
     "fudan_library_book_seat": {
         "day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00",
@@ -57,10 +62,10 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             (["--module", "academic"], {name for name in TOOLS if name.startswith(
                 ("fudan_jw_", "fudan_elearning_", "fudan_course_", "fudan_weekly_", "fudan_academic_", "fudan_school_"))
             } | {"fudan_jw_notices", "fudan_school_notices"}),
-            (["--read-only", "--module", "campus"],
+            (["--read-only", "--module", "campus", "--module", "forum"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
-              "fudan_ehall_apps"}),
+              "fudan_ehall_apps", "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
             (["--read-only", "--module", "ecard"],
@@ -143,7 +148,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                             continue
                         result = await session.call_tool(tool.name, TOOLS[tool.name])
                         self.assertFalse(result.isError)
-                        expected = "login_required"
+                        expected = "unsupported" if tool.name.startswith("fudan_forum_") else "login_required"
                         if booking or tool.name in {"fudan_jw_notice_detail", "fudan_school_notice_detail"}:
                             expected = "invalid_input"
                         self.assertEqual(result.structuredContent["status"], expected)

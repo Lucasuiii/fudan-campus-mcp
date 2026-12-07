@@ -1,27 +1,44 @@
-"""Read the fixed Fudan classroom timetable through WebVPN."""
+"""The WebVPN destinations used by this MCP. No caller-supplied hosts."""
 
+import re
 from urllib.parse import parse_qsl, urlsplit
 
 from .browser import WEBVPN
 from .parsers import SourceError
 
 VPN_HOST = "webvpn.fudan.edu.cn"
+FORUM = WEBVPN + "/https/77726476706e69737468656265737421f6f853892a7e6e546b0086a09d1b203a46/api"
+FORUM_AUTH = WEBVPN + "/https/77726476706e69737468656265737421f1e2559469366c45760785a9d6562c38/api"
 TIMETABLE = WEBVPN + "/http/77726476706e69737468656265737421a1a70fca737e39032e46df/"
+FORUM_PATH = urlsplit(FORUM).path
+AUTH_PATH = urlsplit(FORUM_AUTH).path
 TIMETABLE_PATH = urlsplit(TIMETABLE).path
+THREAD_PATH = re.compile(re.escape(FORUM_PATH) + r"/holes/[1-9][0-9]{0,18}/floors\Z")
 
 
-def is_timetable(soup):
-    return soup.title is not None and soup.title.get_text(strip=True) == "在线课表"
-
-
-async def fetch(context, url):
+async def fetch(context, url, *, method="GET", headers=None, data=None):
+    """Send WebVPN requests only to the known application endpoints."""
     parts = urlsplit(url)
-    if (parts.scheme, parts.netloc, parts.path) != ("https", VPN_HOST, TIMETABLE_PATH) or parts.fragment:
-        raise SourceError("invalid_input", "该地址不在复旦在线课表访问范围内。")
+    if (parts.scheme, parts.netloc) != ("https", VPN_HOST) or parts.fragment:
+        raise SourceError("invalid_input", "该地址不在复旦 WebVPN 的授权范围内。")
     try:
         keys = {key for key, _ in parse_qsl(parts.query, keep_blank_values=True, max_num_fields=8)}
     except ValueError:
-        raise SourceError("invalid_input", "在线课表查询参数无法识别。") from None
-    if not keys <= {"b", "building", "c", "p", "day"}:
-        raise SourceError("invalid_input", "该参数不在复旦在线课表访问范围内。")
-    return await context.request.fetch(url, method="GET", max_redirects=0, timeout=12000)
+        raise SourceError("invalid_input", "WebVPN 查询参数无法识别。") from None
+    path = parts.path
+    if method == "POST":
+        allowed = path in (AUTH_PATH + "/login", AUTH_PATH + "/refresh") and not keys
+    elif method == "GET":
+        allowed = (
+            (path == FORUM_PATH + "/holes" and keys <= {"division_id", "length", "order"})
+            or (path == FORUM_PATH + "/floors/search" and keys <= {"search", "offset", "size"})
+            or (THREAD_PATH.fullmatch(path) is not None and keys <= {"offset", "size"})
+            or (path == TIMETABLE_PATH and keys <= {"b", "building", "c", "p", "day"})
+        )
+    else:
+        allowed = False
+    if not allowed or (path == TIMETABLE_PATH and (headers or data is not None)):
+        raise SourceError("invalid_input", "该请求不在复旦 WebVPN 的授权范围内。")
+    return await context.request.fetch(
+        url, method=method, headers=headers, data=data, max_redirects=0, timeout=12000,
+    )

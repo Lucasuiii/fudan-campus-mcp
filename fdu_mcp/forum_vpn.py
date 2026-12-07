@@ -1,0 +1,305 @@
+import asyncio
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode, urljoin
+
+from playwright.async_api import APIRequestContext, async_playwright
+
+from . import browser, campus_gateway, credentials, webvpn_cas
+from .parsers import SourceError, TZ
+
+# Fixed service paths used by DanXi's WebVPN transport. The VPN session
+# is held by the same dedicated Chromium profile as the academic tools.
+FORUM = campus_gateway.FORUM
+AUTH = campus_gateway.FORUM_AUTH
+MISSING_VPN = webvpn_cas.MANUAL
+MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
+VPN_AUTO_LOCK = asyncio.Lock()
+
+
+class BrowserRequired(Exception):
+    """Resume through the existing browser and sign-in path."""
+
+
+class GatewayRequest:
+    def __init__(self, request: APIRequestContext):
+        self.request = request
+
+    async def cookies(self, _url):
+        return (await self.request.storage_state())["cookies"]
+
+
+async def request_json(context, url, *, token=None, data=None, post=False):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    response = await campus_gateway.fetch(
+        context, url, method="POST" if post else "GET", headers=headers, data=data,
+    )
+    try:
+        if 300 <= response.status < 400:
+            target = urljoin(url, response.headers.get("location", ""))
+            if browser.auth_url(target) or target.startswith(browser.WEBVPN + "/login?"):
+                raise SourceError("login_required", MISSING_VPN)
+            raise SourceError("request_failed", "WebVPN 返回了意外跳转。")
+        if response.status == 401:
+            return 401, None
+        if response.status != 200:
+            raise SourceError("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
+        body = await response.text()
+        if body.lstrip().startswith("<") and browser.auth_html(body):
+            raise SourceError("login_required", MISSING_VPN)
+        try:
+            return 200, json.loads(body)
+        except ValueError:
+            raise SourceError("structure_changed", "茶楼 WebVPN 没有返回可识别的 JSON。") from None
+    finally:
+        await response.dispose()
+
+
+def tokens(payload):
+    if isinstance(payload, dict):
+        access, refresh = payload.get("access"), payload.get("refresh")
+        if all(isinstance(value, str) and 0 < len(value) <= 4096
+               and value.isascii() and not any(symbol.isspace() for symbol in value)
+               for value in (access, refresh)):
+            return access, refresh
+    raise SourceError("structure_changed", "茶楼登录响应缺少可用的会话。")
+
+
+def save_token(path: Path, payload):
+    access, refresh = tokens(payload)
+    save_private_json(path, {"access": access, "refresh": refresh})
+
+
+def save_private_json(path: Path, payload):
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as output:
+            temporary = Path(output.name)
+            json.dump(payload, output)
+            output.flush()
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def token_file(root):
+    folder = root / "forum"
+    browser.private_dir(folder)
+    return folder / "webvpn-token.json"
+
+
+def saved_vpn_cookies(root):
+    path = token_file(root).with_name("gateway-session.json")
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return []
+    if not isinstance(stored, list):
+        return []
+    now = time.time()
+    return [cookie for cookie in stored if isinstance(cookie, dict)
+            and cookie.get("domain") in (webvpn_cas.VPN_HOST, "." + webvpn_cas.VPN_HOST)
+            and isinstance(cookie.get("expires", -1), (int, float))
+            and (cookie.get("expires", -1) == -1 or cookie["expires"] > now)]
+
+
+async def restore_vpn(context, root):
+    cookies = saved_vpn_cookies(root)
+    if cookies:
+        await context.add_cookies(cookies)
+
+
+async def remember_vpn(context, root):
+    cookies = [cookie for cookie in await context.cookies(browser.WEBVPN)
+               if cookie["domain"].lstrip(".") == campus_gateway.VPN_HOST]
+    if cookies:
+        token_path = token_file(root)
+        save_private_json(token_path.with_name("gateway-session.json"), cookies)
+        save_private_json(token_path.with_name("gateway-last-success.json"),
+                          {"confirmed_at": datetime.now(TZ).isoformat(timespec="seconds")})
+
+
+def session_status(root):
+    folder = root / "forum"
+    cookie_path = folder / "gateway-session.json"
+    confirmed_path = folder / "gateway-last-success.json"
+    try:
+        stored = json.loads(cookie_path.read_text(encoding="utf-8"))
+        if not isinstance(stored, list):
+            raise ValueError
+        modified = datetime.fromtimestamp(cookie_path.stat().st_mtime, TZ)
+    except (FileNotFoundError, ValueError):
+        stored = []
+        modified = None
+    try:
+        mark = json.loads(confirmed_path.read_text(encoding="utf-8"))
+        confirmed = datetime.fromisoformat(mark["confirmed_at"])
+        if confirmed.tzinfo is None:
+            confirmed = None
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        confirmed = None
+
+    expirations = set()
+    session_count = 0
+    for cookie in stored:
+        if not isinstance(cookie, dict) or str(cookie.get("domain", "")).lstrip(".") != campus_gateway.VPN_HOST:
+            continue
+        expires = cookie.get("expires", -1)
+        if expires == -1:
+            session_count += 1
+        elif isinstance(expires, (int, float)):
+            try:
+                expirations.add(datetime.fromtimestamp(expires, TZ).isoformat(timespec="seconds"))
+            except (ValueError, OverflowError, OSError):
+                continue
+    return {
+        "cookie_file_updated_at": modified.isoformat(timespec="seconds") if modified else None,
+        "observed_access_at": confirmed.astimezone(TZ).isoformat(timespec="seconds") if confirmed else None,
+        "cookie_expirations": sorted(expirations),
+        "session_cookies": session_count,
+    }
+
+
+async def sign_in_vpn(context, root):
+    guard = token_file(root).with_name("uis-manual-login-required")
+    if guard.exists():
+        raise SourceError("login_required", MISSING_VPN)
+    raw = await asyncio.to_thread(credentials.read_credential, root)
+    if raw is None:
+        raise SourceError("login_required", MISSING_VPN)
+    try:
+        credential = credentials.Credential(**json.loads(raw))
+    except (TypeError, ValueError):
+        raise SourceError("login_required", MISSING_VPN) from None
+    try:
+        cookies = await webvpn_cas.establish(credential)
+    except SourceError as error:
+        if error.status == "login_required":
+            guard.touch(mode=0o600)
+        raise
+    await context.add_cookies(cookies)
+    save_private_json(token_file(root).with_name("gateway-session.json"), cookies)
+
+
+async def with_vpn(context, root, url, **kwargs):
+    return await using_vpn(context, root, lambda: request_json(context, url, **kwargs))
+
+
+async def using_vpn(context, root, load):
+    try:
+        response = await load()
+    except SourceError as error:
+        if error.status != "login_required" or str(error) != MISSING_VPN:
+            raise
+        if isinstance(context, GatewayRequest):
+            raise BrowserRequired from None
+        async with VPN_AUTO_LOCK:
+            await sign_in_vpn(context, root)
+            response = await load()
+    token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
+    return response
+
+
+async def use_stored_forum_login(context, root):
+    if isinstance(context, GatewayRequest):
+        raise BrowserRequired
+    payload = await asyncio.to_thread(credentials.read_rn_credential, credentials.RN_FORUM_HELPER)
+    if payload is None:
+        raise SourceError("login_required", MISSING_FORUM)
+    try:
+        stored = json.loads(payload)
+        revision = stored["revision"]
+        email, password = stored["username"], stored["password"]
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{32}", revision):
+            raise ValueError
+        if not all(isinstance(value, str) and value for value in (email, password)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise SourceError("login_required", MISSING_FORUM) from None
+    attempt = token_file(root).with_name("rejected-forum-revision")
+    if attempt.exists() and attempt.read_text(encoding="ascii") == revision:
+        raise SourceError("login_required", MISSING_FORUM)
+    await login_in_browser(context, root, email, password, rejected=(attempt, revision))
+
+
+async def login(email, password):
+    with browser.profile_lock() as root:
+        async with browser.browser(root) as context:
+            await login_in_browser(context, root, email, password)
+
+
+async def login_in_browser(context, root, email, password, *, rejected=None):
+    status, payload = await with_vpn(
+        context, root, AUTH + "/login", data={"email": email, "password": password}, post=True,
+    )
+    if status == 401:
+        if rejected is not None:
+            attempt, revision = rejected
+            attempt.write_text(revision, encoding="ascii")
+        raise SourceError("login_required", "旦挞茶楼拒绝登录。请检查茶楼邮箱和密码。")
+    save_token(token_file(root), payload)
+    await remember_vpn(context, root)
+    token_file(root).with_name("rejected-forum-revision").unlink(missing_ok=True)
+
+
+async def read(path, parameters):
+    return await read_with_session(lambda context, root: read_in_browser(context, root, path, parameters))
+
+
+async def read_with_session(load):
+    with browser.profile_lock() as root:
+        cookies = saved_vpn_cookies(root)
+        if cookies:
+            try:
+                async with async_playwright() as playwright:
+                    try:
+                        request = await playwright.request.new_context(storage_state={"cookies": cookies, "origins": []})
+                    except browser.BrowserError as error:
+                        # The browser profile can still contain a usable session
+                        # if a previously persisted snapshot is malformed.
+                        cookies = []
+                        raise BrowserRequired from error
+                    try:
+                        return await load(GatewayRequest(request), root)
+                    finally:
+                        await request.dispose()
+            except BrowserRequired:
+                pass
+        async with browser.browser(root) as context:
+            if cookies:
+                await restore_vpn(context, root)
+            return await load(context, root)
+
+
+async def read_in_browser(context, root, path, parameters):
+    path_to_token = token_file(root)
+    if not path_to_token.exists():
+        await use_stored_forum_login(context, root)
+    access, refresh = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
+    url = f"{FORUM}{path}?{urlencode(parameters)}"
+    status, payload = await with_vpn(context, root, url, token=access)
+    if status == 200:
+        if isinstance(payload, list):
+            await remember_vpn(context, root)
+        return payload
+    status, refreshed = await with_vpn(context, root, AUTH + "/refresh", token=refresh, post=True)
+    if status == 401:
+        await use_stored_forum_login(context, root)
+        access, _ = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
+    else:
+        save_token(path_to_token, refreshed)
+        access, _ = tokens(refreshed)
+    status, payload = await with_vpn(context, root, url, token=access)
+    if status == 401:
+        raise SourceError("login_required", MISSING_FORUM)
+    if isinstance(payload, list):
+        await remember_vpn(context, root)
+    return payload

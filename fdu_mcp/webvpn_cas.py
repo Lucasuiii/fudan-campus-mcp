@@ -1,4 +1,4 @@
-"""Fudan's password-only CAS flow for WebVPN."""
+"""Fudan's password-only CAS flow, based on iCourseNotes' WebVPN client."""
 
 import asyncio
 import base64
@@ -7,12 +7,11 @@ import re
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from .browser import WEBVPN, auth_html
-from .campus_gateway import TIMETABLE, VPN_HOST, is_timetable
+from .campus_gateway import FORUM as FORUM_GATEWAY, VPN_HOST
 from .parsers import SourceError, changed
 
 UIS = "https://id.fudan.edu.cn"
@@ -30,7 +29,7 @@ class CallbackTimeout(Exception):
 CALLBACK_ERRORS = {
     "no_headers": "复旦 WebVPN 的 CAS 回跳超时，未收到响应头。",
     "no_cookie": "复旦 WebVPN 已响应 CAS 回跳，但没有可复用的网关 Cookie。",
-    "verification_failed": "复旦 WebVPN 回跳后，在线课表未通过会话校验。",
+    "verification_failed": "复旦 WebVPN 回跳后，茶楼分区接口未通过会话校验。",
 }
 
 
@@ -136,8 +135,11 @@ async def redeem_ticket(client, ticket):
                     raise CallbackTimeout("verification_failed")
         if not vpn_cookies(client):
             raise CallbackTimeout("no_cookie")
-        response = await client.get(TIMETABLE, params={"b": "HQ"}, timeout=7)
-        if response.status_code != 200 or not is_timetable(BeautifulSoup(response.text, "html.parser")):
+        response = await client.get(FORUM_GATEWAY + "/divisions", headers={"Accept": "application/json"}, timeout=7)
+        if response.status_code not in (200, 401):
+            raise CallbackTimeout("verification_failed")
+        payload = response.json()
+        if not isinstance(payload, list if response.status_code == 200 else dict):
             raise CallbackTimeout("verification_failed")
     except httpx.TimeoutException:
         raise CallbackTimeout("verification_failed") from None

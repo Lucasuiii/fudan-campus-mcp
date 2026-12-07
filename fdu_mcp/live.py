@@ -27,6 +27,25 @@ class Query(BaseModel):
     include_finished: bool = False
 
 
+class ForumQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Literal["forum"]
+    operation: Literal["latest", "search", "view"]
+    limit: StrictInt = Field(ge=1, le=50)
+    division_id: StrictInt = Field(default=1, gt=0, le=2**63 - 1)
+    hole_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+    offset: StrictInt = Field(default=0, ge=0, le=2**32 - 1)
+    keyword: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_limit(self):
+        maximum = {"latest": 10, "search": 20, "view": 50}[self.operation]
+        if self.limit > maximum:
+            raise ValueError(f"该查询每次最多读取 {maximum} 条。")
+        return self
+
+
 class ClassroomQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -172,7 +191,7 @@ class EhallAppsQuery(BaseModel):
     limit: StrictInt = Field(default=30, ge=1, le=100)
 
 
-Request = (Query | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
+Request = (Query | ForumQuery | ClassroomQuery | LibraryQuery | ElearningQuery | AcademicQuery
            | OverviewQuery | CanteenQuery | EcardQuery | EcardSummaryQuery | EcardBalanceQuery
            | NoticeQuery | GradesQuery | CurriculumQuery | ElectricityQuery | BusQuery
            | EhallAppsQuery)

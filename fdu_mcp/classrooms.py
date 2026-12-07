@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import browser, campus_gateway, webvpn, live
+from . import browser, campus_gateway, forum_vpn, live
 from .parsers import SourceError, Status, TZ, changed
 
 SOURCE = "复旦在线课表 · 教室排课"
@@ -143,7 +143,7 @@ def cached_buildings(root):
 def cache_buildings(root, options):
     with suppress(OSError):
         data = BuildingCatalog(fetched_at=datetime.now(TZ).timestamp(), options=options)
-        webvpn.save_private_json(root / CATALOG_FILE, data.model_dump(mode="json"))
+        forum_vpn.save_private_json(root / CATALOG_FILE, data.model_dump(mode="json"))
 
 
 def schedule_periods(soup):
@@ -238,20 +238,20 @@ async def page(context, root, day, params):
         try:
             redirect = urljoin(url, response.headers.get("location", ""))
             if 300 <= response.status < 400 and browser.auth_url(redirect):
-                raise SourceError("login_required", webvpn.MISSING_VPN)
+                raise SourceError("login_required", forum_vpn.MISSING_VPN)
             if response.status != 200:
                 raise SourceError("request_failed", f"在线课表请求失败（HTTP {response.status}）。")
             html = await response.text()
             soup = BeautifulSoup(html, "html.parser")
-            if not campus_gateway.is_timetable(soup):
+            if not soup.title or soup.title.get_text(strip=True) != "在线课表":
                 if browser.auth_html(html):
-                    raise SourceError("login_required", webvpn.MISSING_VPN)
+                    raise SourceError("login_required", forum_vpn.MISSING_VPN)
                 raise changed("WebVPN 响应不是可识别的在线课表。")
             return soup
         finally:
             await response.dispose()
 
-    soup = await webvpn.using_vpn(context, root, load)
+    soup = await forum_vpn.using_vpn(context, root, load)
     display_day = DATE.search(soup.get_text(" ", strip=True))
     if not display_day or tuple(map(int, display_day[1].split("-"))) != (day.year, day.month, day.day):
         raise changed("在线课表没有显示所请求的日期。")
@@ -303,7 +303,7 @@ async def read_in_browser(context, root, request):
         for room in rooms:
             group = occupied if room.occupied_periods else unknown if room.unknown_periods else free
             group.append(room)
-        await webvpn.remember_vpn(context, root)
+        await forum_vpn.remember_vpn(context, root)
         return ClassroomResult(status="ok", message="空闲表示所选节次未显示排课。现场开放和临时占用以学校安排为准。",
                                day=day, building=label, periods=selected, fetched_at=datetime.now(TZ),
                                free_rooms=free, occupied_rooms=occupied, unknown_rooms=unknown)
@@ -323,7 +323,7 @@ async def query(request):
                 if active is not None:
                     return active
                 try:
-                    return await webvpn.read_with_session(
+                    return await forum_vpn.read_with_session(
                         lambda context, root: read_in_browser(context, root, request),
                     )
                 except browser.ProfileBusy:

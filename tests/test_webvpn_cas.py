@@ -7,7 +7,7 @@ from fdu_mcp import credentials, webvpn_cas as cas
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_protected_timetable_verifies_session_without_named_ticket_cookie(self):
+    async def test_protected_forum_verifies_session_without_named_ticket_cookie(self):
         ticket = cas.WEBVPN + "/login?ticket=fixture"
         seen = []
 
@@ -21,14 +21,13 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["Cookie"], "gateway=fixture-cookie")
             if request.url.path == "/":
                 return httpx.Response(200)
-            self.assertEqual(request.url.path, httpx.URL(cas.TIMETABLE).path)
-            self.assertEqual(request.url.params["b"], "HQ")
-            return httpx.Response(200, text="<title>在线课表</title>")
+            self.assertEqual(str(request.url), cas.FORUM_GATEWAY + "/divisions")
+            return httpx.Response(401, json={"detail": "fixture"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             cookies = await cas.redeem_ticket(client, ticket)
         self.assertEqual([cookie.name for cookie in cookies], ["gateway"])
-        self.assertEqual(seen, ["/login", "/", httpx.URL(cas.TIMETABLE).path])
+        self.assertEqual(seen, ["/login", "/", httpx.URL(cas.FORUM_GATEWAY + "/divisions").path])
 
     async def test_timeout_restarts_with_a_fresh_client_and_ticket(self):
         tickets = [cas.WEBVPN + "/login?ticket=first", cas.WEBVPN + "/login?ticket=second"]

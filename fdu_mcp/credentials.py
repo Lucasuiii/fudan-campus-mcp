@@ -25,6 +25,7 @@ ATTEMPT = "automatic-login.pending"
 WIN_CREDENTIAL_FILE = "uis-credential.dpapi"
 WIN_OTP_FILE = "uis-otp.dpapi"
 RN_HELPER = Path("/opt/fudan-course-mcp/deploy/read-rn-credential")
+RN_FORUM_HELPER = RN_HELPER.with_name("read-rn-forum-credential")
 ACCOUNT_SELECTOR = (
     'input[autocomplete="username"]:visible, input[name="username"]:visible, '
     'input[placeholder*="学工号"]:visible, input[placeholder*="学号"]:visible, '

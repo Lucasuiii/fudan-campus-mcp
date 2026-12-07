@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ def provision(name):
         value = payload[key]
         if not isinstance(value, str) or not 1 <= len(value) <= limit:
             raise ValueError
+    if name == "fudan-forum":
+        payload["revision"] = secrets.token_hex(16)
     seal(name, payload)
 
 
@@ -70,10 +73,16 @@ def main():
         print("RN 托管资料已移除。")
     elif sys.argv[1] == "store-otp":
         provision_otp()
-        print("UIS 动态口令种子已加密保存。")
+        print("RN UIS 动态口令种子已加密保存。")
     elif sys.argv[1] == "remove-otp":
         OTP_ENCRYPTED.unlink(missing_ok=True)
-        print("托管动态口令种子已移除。")
+        print("RN 托管动态口令种子已移除。")
+    elif sys.argv[1] == "store-forum":
+        provision("fudan-forum")
+        print("RN 茶楼登录资料已加密保存。")
+    elif sys.argv[1] == "remove-forum":
+        (STATE / "fudan-forum.cred").unlink(missing_ok=True)
+        print("RN 茶楼托管资料已移除。")
     elif sys.argv[1] == "store-mail":
         provision("fudan-mail")
         print("RN 学生邮箱客户端凭据已加密保存。")

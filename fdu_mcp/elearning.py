@@ -12,7 +12,7 @@ from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
 from . import browser, credentials, live
-from .webvpn import save_private_json
+from .forum_vpn import save_private_json
 from .parsers import SourceError, SourceReport, Status, TZ, changed
 
 HOST = "elearning.fudan.edu.cn"

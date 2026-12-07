@@ -1,0 +1,222 @@
+from contextlib import asynccontextmanager
+import json
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fdu_mcp import campus_gateway, forum, live
+from fdu_mcp.__main__ import fudan_forum_search, fudan_forum_thread
+from fdu_mcp import forum_vpn
+from fdu_mcp.parsers import SourceError
+
+
+class ForumTest(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_gateway_session_avoids_chromium(self):
+        cookies = [{"domain": "webvpn.fudan.edu.cn", "expires": -1}]
+        request = AsyncMock()
+        request.storage_state.return_value = {"cookies": cookies}
+        playwright = MagicMock()
+        playwright.request.new_context = AsyncMock(return_value=request)
+        connection = MagicMock()
+        connection.__aenter__.return_value = playwright
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(forum_vpn.browser, "state_dir", return_value=root), \
+                    patch.object(forum_vpn, "saved_vpn_cookies", return_value=cookies), \
+                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn.browser, "browser") as chromium:
+                async def read(context, loaded_root):
+                    self.assertIs(context.request, request)
+                    self.assertEqual(root, loaded_root)
+                    await forum_vpn.remember_vpn(context, root)
+                    return "ok"
+
+                self.assertEqual(await forum_vpn.read_with_session(read), "ok")
+                chromium.assert_not_called()
+                request.dispose.assert_awaited_once()
+                self.assertEqual(forum_vpn.saved_vpn_cookies(root), cookies)
+            self.assertEqual(forum_vpn.saved_vpn_cookies(root), cookies)
+
+    async def test_trusted_login_redirect_falls_back_to_browser_after_disposing_direct_context(self):
+        cookies = [{"domain": "webvpn.fudan.edu.cn", "expires": -1}]
+        request = AsyncMock()
+        playwright = MagicMock()
+        playwright.request.new_context = AsyncMock(return_value=request)
+        connection = MagicMock()
+        connection.__aenter__.return_value = playwright
+        chrome = AsyncMock()
+
+        @asynccontextmanager
+        async def launch(_root):
+            request.dispose.assert_awaited_once()
+            yield chrome
+
+        async def read(context, root):
+            async def load():
+                if context is not chrome:
+                    raise SourceError("login_required", forum_vpn.MISSING_VPN)
+                return "ok"
+            return await forum_vpn.using_vpn(context, root, load)
+
+        with TemporaryDirectory() as directory:
+            with patch.object(forum_vpn.browser, "state_dir", return_value=Path(directory)), \
+                    patch.object(forum_vpn, "saved_vpn_cookies", return_value=cookies), \
+                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn, "sign_in_vpn", new_callable=AsyncMock) as sign_in, \
+                    patch.object(forum_vpn.browser, "browser", launch):
+                self.assertEqual(await forum_vpn.read_with_session(read), "ok")
+                sign_in.assert_not_called()
+                chrome.add_cookies.assert_awaited_once_with(cookies)
+
+    async def test_invalid_snapshot_falls_back_without_injecting_it_into_chromium(self):
+        connection = MagicMock()
+        connection.__aenter__.return_value.request.new_context = AsyncMock(
+            side_effect=forum_vpn.browser.BrowserError("invalid snapshot"))
+        chrome = AsyncMock()
+        browser = MagicMock()
+        browser.__aenter__.return_value = chrome
+        read = AsyncMock(return_value="ok")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(forum_vpn.browser, "state_dir", return_value=root), \
+                    patch.object(forum_vpn, "saved_vpn_cookies", return_value=[{"domain": "webvpn.fudan.edu.cn"}]), \
+                    patch.object(forum_vpn, "async_playwright", return_value=connection), \
+                    patch.object(forum_vpn.browser, "browser", return_value=browser):
+                self.assertEqual(await forum_vpn.read_with_session(read), "ok")
+                read.assert_awaited_once_with(chrome, root)
+                chrome.add_cookies.assert_not_called()
+
+    def test_latest_uses_server_activity_order_and_preserves_times(self):
+        request = live.ForumQuery(source="forum", operation="latest", limit=5)
+        self.assertEqual(forum.endpoint(request)[1]["order"], "time_updated")
+        posts = forum.read_posts("latest", [{"id": 32, "division_id": 1,
+                                             "time_created": "created", "time_updated": "updated"}], 5)
+        self.assertEqual((posts[0].created_at, posts[0].updated_at), ("created", "updated"))
+
+    async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
+        with patch.object(forum, "query", new_callable=AsyncMock) as query:
+            await fudan_forum_thread(32)
+            self.assertEqual(forum.endpoint(query.await_args.args[0])[1], {"offset": 0, "size": 30})
+            await fudan_forum_thread(32, 50, 50)
+            self.assertEqual(forum.endpoint(query.await_args.args[0])[1], {"offset": 50, "size": 50})
+
+    async def test_thread_paginates_using_raw_rows_even_when_deleted(self):
+        load = AsyncMock(side_effect=[
+            [{"id": n, "deleted": True} for n in range(20, 30)],
+            [{"id": n, "deleted": True} for n in range(30, 36)],
+        ])
+        request = live.ForumQuery(source="forum", operation="view", hole_id=32, offset=20, limit=50)
+        result = await forum.load_pages(request, load)
+        self.assertEqual([call.args[0].offset for call in load.await_args_list], [20, 30])
+        self.assertEqual(len(result), 16)
+
+    async def test_gateway_only_sends_fixed_school_requests(self):
+        context = AsyncMock()
+        url = campus_gateway.TIMETABLE + "?b=HQ"
+        await campus_gateway.fetch(context, url)
+        context.request.fetch.assert_awaited_once_with(
+            url, method="GET", headers=None, data=None, max_redirects=0, timeout=12000,
+        )
+        for method, target in (
+            ("GET", "https://example.invalid/"),
+            ("GET", "https://webvpn.fudan.edu.cn/http/unregistered/"),
+            ("GET", campus_gateway.TIMETABLE + "?url=https://example.invalid/"),
+            ("POST", campus_gateway.TIMETABLE),
+            ("POST", campus_gateway.FORUM + "/holes"),
+        ):
+            with self.assertRaises(SourceError):
+                await campus_gateway.fetch(context, target, method=method)
+        context.request.fetch.assert_awaited_once()
+
+    async def test_gateway_restore_filters_expired_and_other_domains(self):
+        active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = forum_vpn.token_file(root).with_name("gateway-session.json")
+            forum_vpn.save_private_json(cache, [
+                active, {"domain": "id.fudan.edu.cn"},
+                {"domain": ".webvpn.fudan.edu.cn", "expires": 1},
+            ])
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            context = AsyncMock()
+            await forum_vpn.restore_vpn(context, root)
+            context.add_cookies.assert_awaited_once_with([active])
+
+    async def test_renew_webvpn_only_on_a_trusted_login_redirect(self):
+        required = SourceError("login_required", forum_vpn.MISSING_VPN)
+        with TemporaryDirectory() as directory, \
+                patch.object(forum_vpn, "request_json", new_callable=AsyncMock,
+                             side_effect=[required, (200, [])]) as request, \
+                patch.object(forum_vpn, "sign_in_vpn", new_callable=AsyncMock) as sign_in:
+            root = Path(directory)
+            url = forum_vpn.FORUM + "/holes"
+            self.assertEqual(await forum_vpn.with_vpn(None, root, url), (200, []))
+            sign_in.assert_awaited_once_with(None, root)
+            self.assertEqual(request.await_count, 2)
+
+    async def test_gateway_status_exposes_times_without_cookie_values(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = AsyncMock()
+            context.cookies.return_value = [
+                {"domain": "webvpn.fudan.edu.cn", "expires": -1, "value": "fictional-secret"},
+                {"domain": ".webvpn.fudan.edu.cn", "expires": 1893456000, "value": "fictional-secret"},
+            ]
+            await forum_vpn.remember_vpn(context, root)
+            status = forum_vpn.session_status(root)
+            self.assertEqual(status["session_cookies"], 1)
+            self.assertEqual(status["cookie_expirations"], ["2030-01-01T08:00:00+08:00"])
+            self.assertIsNotNone(status["observed_access_at"])
+            self.assertNotIn("fictional-secret", json.dumps(status))
+
+    async def test_webvpn_uses_fixed_floors_path(self):
+        payload = [{"hole_id": 32, "id": 64, "content": "虚构楼层"}]
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.live, "relay", new_callable=AsyncMock, return_value=None), \
+                patch.object(forum.forum_vpn, "read", new_callable=AsyncMock, return_value=payload) as fetch:
+            result = await fudan_forum_thread(32, 5, 3)
+        fetch.assert_awaited_once_with("/holes/32/floors", {"offset": 3, "size": 5})
+        self.assertEqual(result.items[0].excerpt, "虚构楼层")
+
+    async def test_webvpn_reuses_running_login_browser(self):
+        async def respond(request):
+            self.assertIsInstance(request, live.ForumQuery)
+            self.assertEqual((request.operation, request.hole_id), ("view", 32))
+            return forum.ForumResult(status="empty", message="虚构测试", items=[])
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                    patch.object(forum.browser, "state_dir", return_value=root):
+                async with live.serve(root, respond):
+                    result = await fudan_forum_thread(32)
+        self.assertEqual(result.status, "empty")
+
+    async def test_search_option_like_keyword_is_data(self):
+        mock_reply = json.dumps([
+            {"hole_id": 32, "id": 64, "content": "虚构" * 1200, "anonyname": "内部字段"},
+            {"hole_id": 32, "id": 65, "content": "已删除", "deleted": True},
+        ]).encode()
+        with TemporaryDirectory() as directory, patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
+                patch.dict(forum.os.environ, {"FDU_FORUM_CLI": "/bin/echo"}), \
+                patch.object(forum.subprocess, "run", return_value=CompletedProcess([], 0, mock_reply, b"")) as run:
+            result = await fudan_forum_search("--help", 5)
+        args = run.call_args.args[0]
+        self.assertEqual(args[-5:], ["search", "--limit", "5", "--", "--help"])
+        self.assertEqual(run.call_args.kwargs["umask"], 0o077)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(len(result.items), 1)
+        self.assertEqual((result.items[0].hole_id, result.items[0].floor_id), (32, 64))
+        self.assertTrue(result.items[0].truncated)
+        self.assertNotIn("内部字段", result.model_dump_json())
+
+    async def test_forum_login_error_does_not_return_cli_stderr(self):
+        error = b"Not logged in. Run danta login. fictional token"
+        with TemporaryDirectory() as directory, patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
+                patch.dict(forum.os.environ, {"FDU_FORUM_CLI": "/bin/echo"}), \
+                patch.object(forum.subprocess, "run", return_value=CompletedProcess([], 1, b"", error)):
+            result = await fudan_forum_search("虚构查询")
+        self.assertEqual(result.status, "login_required")
+        self.assertNotIn("fictional token", result.model_dump_json())
