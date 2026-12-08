@@ -7,7 +7,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fdu_mcp import campus_gateway, forum, live
-from fdu_mcp.__main__ import fudan_forum_latest, fudan_forum_search, fudan_forum_thread
+from fdu_mcp.__main__ import (
+    fudan_forum_course_reviews,
+    fudan_forum_latest,
+    fudan_forum_messages,
+    fudan_forum_reply,
+    fudan_forum_search,
+    fudan_forum_thread,
+)
 from fdu_mcp import forum_vpn
 from fdu_mcp.parsers import SourceError
 
@@ -127,18 +134,25 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             url, method="GET", headers=None, data=None, max_redirects=0, timeout=12000,
         )
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/tags")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/messages?not_read=true")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes/32/floors", method="POST", data={"content": "ok"})
+        await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses")
+        await campus_gateway.fetch(context, campus_gateway.DANKE + "/group/1")
+        await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses/1/reviews")
         for method, target in (
             ("GET", "https://example.invalid/"),
             ("GET", "https://webvpn.fudan.edu.cn/http/unregistered/"),
             ("GET", campus_gateway.TIMETABLE + "?url=https://example.invalid/"),
             ("GET", campus_gateway.FORUM + "/tags?search=x"),
+            ("GET", campus_gateway.FORUM + "/messages?bad=1"),
+            ("GET", campus_gateway.DANKE + "/courses/1/unknown"),
             ("POST", campus_gateway.TIMETABLE),
             ("POST", campus_gateway.FORUM + "/holes"),
         ):
             with self.assertRaises(SourceError):
                 await campus_gateway.fetch(context, target, method=method)
-        self.assertEqual(context.request.fetch.await_count, 3)
+        self.assertEqual(context.request.fetch.await_count, 8)
 
     async def test_gateway_restore_filters_expired_and_other_domains(self):
         active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
@@ -289,3 +303,70 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         fetch.assert_awaited_once_with("/tags", {})
         self.assertEqual([tag.name for tag in first.tags], ["高数", "高数A", "大学高数"])
         self.assertEqual([tag.name for tag in second.tags], ["大学高数"])
+
+    async def test_messages_returns_notifications_with_hole_links(self):
+        payload = [{
+            "id": 601, "message": "您的内容有新回复", "description": "一条新回复",
+            "code": "reply", "has_read": False, "related_floor_id": 705,
+            "data": {"hole_id": 321}, "time_created": "2026-12-08T10:00:00+08:00",
+        }]
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(return_value=payload)) as fetch:
+            result = await fudan_forum_messages(unread_only=True, limit=10)
+        fetch.assert_awaited_once_with("/messages", {"not_read": "true"})
+        self.assertEqual(result.status, "ok")
+        self.assertEqual((result.messages[0].hole_id, result.messages[0].floor_id), (321, 705))
+        self.assertFalse(result.messages[0].has_read)
+
+    async def test_course_reviews_searches_caches_and_loads_reviews(self):
+        catalog = [{
+            "id": 1, "name": "《孟子》导读", "code": "PHIL119017", "department": "哲学学院",
+            "campus_name": "邯郸校区", "course_list": [{
+                "id": 10, "code_id": "PHIL119017.01", "teachers": "徐波",
+                "credit": 2, "year": 2022, "semester": 1,
+            }],
+        }]
+        detail = {
+            "id": 10, "name": "《孟子》导读", "code": "PHIL119017", "code_id": "PHIL119017.01",
+            "teachers": "徐波", "credit": 2, "year": 2022, "semester": 1,
+            "review_list": [{
+                "id": 9, "title": "好课", "content": "内容扎实" * 600, "vote": 12, "remark": 3,
+                "rank": {"overall": 5, "content": 4, "workload": 2, "assessment": 5},
+            }],
+        }
+        with TemporaryDirectory() as directory, \
+                patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(side_effect=[catalog, detail])) as fetch:
+            searched = await fudan_forum_course_reviews(keyword="孟子", limit=5)
+            cached = await fudan_forum_course_reviews(keyword="徐波", limit=5)
+            reviewed = await fudan_forum_course_reviews(course_id=10, limit=5)
+            self.assertTrue((Path(directory) / "forum" / forum.DANKE_CACHE).is_file())
+        self.assertEqual(fetch.await_count, 2)
+        self.assertEqual((searched.status, searched.course_groups[0].group_id), ("ok", 1))
+        self.assertEqual(cached.course_groups[0].courses[0].course_id, 10)
+        self.assertEqual((reviewed.status, reviewed.course.teachers), ("ok", "徐波"))
+        self.assertFalse(reviewed.reviews[0].truncated)
+        self.assertEqual(reviewed.reviews[0].rank.overall, 5)
+
+    async def test_reply_requires_confirm_and_never_retries_post_on_timeout(self):
+        with patch.object(forum.forum_vpn, "read", AsyncMock()) as post:
+            blocked = await fudan_forum_reply(32, "回复内容", confirm=False)
+        self.assertEqual(blocked.status, "invalid_input")
+        post.assert_not_called()
+
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(return_value={
+                    "id": 888, "hole_id": 32, "content": "回复内容", "time_created": "t",
+                })) as post:
+            ok = await fudan_forum_reply(32, " 回复内容 ", confirm=True)
+        post.assert_awaited_once_with("/holes/32/floors", {}, data={"content": "回复内容"}, post=True)
+        self.assertEqual((ok.status, ok.items[0].floor_id), ("ok", 888))
+
+    async def test_forum_vpn_read_post_disables_timeout_retry(self):
+        with patch.object(forum_vpn, "read_with_session", AsyncMock(return_value={"id": 1})) as runner:
+            await forum_vpn.read("/holes/32/floors", {}, data={"content": "x"}, post=True)
+        self.assertFalse(runner.await_args.kwargs["retry_on_timeout"])

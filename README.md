@@ -56,18 +56,18 @@
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **36 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
+服务端共提供 **39 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`academic`** | 17 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/动态/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
 | **`campus`** | 12 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 3 写入（预约与取消均需二次确认） |
 | **`ecard`** | 1 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
-| **`forum`** | 3 | 旦挞茶楼最新帖（按最近回复排序）、关键词搜索与单洞楼层分页读取 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 全部只读 |
+| **`forum`** | 6 | 旦挞茶楼最新帖/搜正文/搜标签/读洞、个人未读回复消息、旦挞课评检索与评价读取、指定洞号回复 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 5 只读 + 1 写入（回帖需二次确认） |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
 
 <details>
-<summary><strong>点击展开全部 36 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 39 项工具明细（含参数与数据源说明）</strong></summary>
 
 ### 1. 教务与日程（`academic` 模块 · 13 项）
 
@@ -119,13 +119,16 @@
 | :--- | :--- | :---: | :--- |
 | `fudan_ecard` | `action` (`balance`/`transactions`/`summary`), `start_day`, `end_day`, `page`, `pages`, `group_by`, `top_merchants` | 只读 | 查实时余额与卡状态（`balance`）、消费/充值/退款流水（`transactions`，默认近 30 天）或按月/日消费趋势与常消费商户汇总（`summary`，默认近 90 天） |
 
-### 5. 旦挞茶楼（`forum` 模块 · 3 项）
+### 5. 旦挞茶楼与课评（`forum` 模块 · 6 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
 | `fudan_forum_latest` | `division_id`（默认 1）, `limit`（默认 5，上限 10）, `tag`（可选） | 只读 | 旦挞茶楼按最近回复活动排序读取最新帖子，支持按精确标签筛选并展示帖子标签 |
 | `fudan_forum_search` | `keyword`, `limit`（默认 5，上限 20）, `scope` (`content`/`tags`) | 只读 | 旦挞茶楼搜正文或搜标签（`scope=tags` 按关键词检索标签名与热度） |
 | `fudan_forum_thread` | `hole_id`, `limit`（默认 30，上限 50）, `offset` | 只读 | 旦挞茶楼单洞楼层分页读取（自动合并后端分页；首楼上限 20000 字，其余楼层节选上限 2000 字） |
+| `fudan_forum_messages` | `unread_only`（默认 `true`）, `limit`（默认 20，上限 50） | 只读 | 读取旦挞茶楼个人通知消息（默认未读），返回关联洞号与楼层摘要 |
+| `fudan_forum_course_reviews` | `keyword` / `group_id` / `course_id`, `limit`（默认 10，上限 20） | 只读 | 查询旦挞课评（`danke.fduhole.com`），支持关键词检索课程（带 6 小时精简缓存）与查看往届评分和评价正文 |
+| `fudan_forum_reply` | `hole_id`, `content`, `confirm` | **写入** | 向指定茶楼洞号发送纯文本回复；必须先向用户确认内容并传 `confirm=true`（`--read-only` 模式默认屏蔽） |
 
 ### 6. 学生云邮箱（`mail` 模块 · 3 项）
 
@@ -204,13 +207,13 @@ uv run --no-sync python -m fdu_mcp login
 | :--- | :--- | :---: | :--- |
 | **只读 · 仅教务与 eLearning** | `uv run --no-sync python -m fdu_mcp serve --read-only --module academic` | 17 | **最推荐新手起步**，工具少、上下文占用低 |
 | **只读 · 教务 + 校园空间** | `uv run --no-sync python -m fdu_mcp serve --read-only --module academic --module campus` | 26 | 需查空教室、图书馆空座、食堂人流与体育馆可约时段 |
-| **只读 · 默认入口（含茶楼）** | `uv run --no-sync python -m fdu_mcp serve --read-only` | 29 | 开放教务 + 校园空间 + 旦挞茶楼全部只读工具 |
-| **只读 · 仅旦挞茶楼** | `uv run --no-sync python -m fdu_mcp serve --read-only --module forum` | 3 | 仅使用茶楼最新帖、搜索与读洞 |
-| **只读 · 默认 + 校园一卡通** | `uv run --no-sync python -m fdu_mcp serve --read-only --ecard` | 30 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
+| **只读 · 默认入口（含茶楼）** | `uv run --no-sync python -m fdu_mcp serve --read-only` | 31 | 开放教务 + 校园空间 + 旦挞茶楼/课评全部只读工具 |
+| **只读 · 仅旦挞茶楼** | `uv run --no-sync python -m fdu_mcp serve --read-only --module forum` | 5 | 仅使用茶楼最新帖、搜正文/标签、读洞、未读消息与课评 |
+| **只读 · 默认 + 校园一卡通** | `uv run --no-sync python -m fdu_mcp serve --read-only --ecard` | 32 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
 | **只读 · 仅校园一卡通** | `uv run --no-sync python -m fdu_mcp serve --read-only --module ecard` | 1 | 只查饭卡余额、流水与消费汇总 |
-| **只读 · 含邮箱与饭卡** | `uv run --no-sync python -m fdu_mcp serve --read-only --student-mail --ecard` | 32 | 开放全部只读工具（不加 `--ecard` 时为 31 项） |
-| **读写 · 含预约与取消** | `uv run --no-sync python -m fdu_mcp serve` | 32 | 需要 Agent 帮忙预约图书馆座位或预约/取消体育场馆（均需 `confirm=true`） |
-| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 36 | 开放全部查询 + 图书馆/体育馆预约与取消 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 35 项） |
+| **只读 · 含邮箱与饭卡** | `uv run --no-sync python -m fdu_mcp serve --read-only --student-mail --ecard` | 34 | 开放全部只读工具（不加 `--ecard` 时为 33 项） |
+| **读写 · 含预约与回帖** | `uv run --no-sync python -m fdu_mcp serve` | 35 | 需要 Agent 帮忙预约图书馆/体育场馆或回复茶楼（均需 `confirm=true`） |
+| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 39 | 开放全部查询 + 图书馆/体育馆预约与取消 + 茶楼回帖 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 38 项） |
 
 Windows 安装 Google Chrome 后，可在项目目录用 `.\deploy\stdio.cmd` 启动，参数与表中相同。首次登录请使用上面的通用命令。
 
@@ -581,7 +584,7 @@ fudan_venue_cancel(appointment_id="981155", confirm=true)                → 取
 
 - **独立会话沙箱**：浏览器数据存放在专用状态目录（macOS：`~/Library/Application Support/fudan-course-mcp`；Linux：`~/.local/state/fudan-course-mcp`），权限强制 `0700`，已禁用自动填充、密码管理器与云同步，macOS 通过 `./deploy/login-mac` 自动排除 Time Machine 备份。
 - **最小权限原则**：[deploy/stdio](deploy/stdio) 默认启用 `--read-only`，且支持通过 `--module` 隔离不使用的能力。
-- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）、体育场馆预约与取消（`fudan_venue_book` / `fudan_venue_cancel`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
+- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）、体育场馆预约与取消（`fudan_venue_book` / `fudan_venue_cancel`）、旦挞茶楼回复（`fudan_forum_reply`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
 - **一键清除本地会话**：
 
   ```sh

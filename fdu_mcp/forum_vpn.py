@@ -16,6 +16,7 @@ from .parsers import SourceError, TZ
 # Fixed service paths used by DanXi's WebVPN transport. The VPN session
 # is held by the same dedicated Chromium profile as the academic tools.
 FORUM = campus_gateway.FORUM
+DANKE = campus_gateway.DANKE
 AUTH = campus_gateway.FORUM_AUTH
 MISSING_VPN = webvpn_cas.MANUAL
 MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
@@ -49,7 +50,7 @@ async def request_json(context, url, *, token=None, data=None, post=False):
             raise SourceError("request_failed", "WebVPN 返回了意外跳转。")
         if response.status == 401:
             return 401, None
-        if response.status != 200:
+        if response.status not in (200, 201):
             raise SourceError("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
         body = await response.text()
         if body.lstrip().startswith("<") and browser.auth_html(body):
@@ -250,8 +251,11 @@ async def login_in_browser(context, root, email, password, *, rejected=None):
     token_file(root).with_name("rejected-forum-revision").unlink(missing_ok=True)
 
 
-async def read(path, parameters):
-    return await read_with_session(lambda context, root: read_in_browser(context, root, path, parameters))
+async def read(path, parameters=None, *, base=FORUM, data=None, post=False):
+    return await read_with_session(
+        lambda context, root: read_in_browser(context, root, path, parameters or {}, base=base, data=data, post=post),
+        retry_on_timeout=not post,
+    )
 
 
 def _replace_route_cookie(cookies, route_cookie):
@@ -282,7 +286,7 @@ async def _gateway_request(cookies, load, root):
         await request.dispose()
 
 
-async def read_with_session(load):
+async def read_with_session(load, *, retry_on_timeout: bool = True):
     with browser.profile_lock() as root:
         cookies = saved_vpn_cookies(root)
         if cookies:
@@ -292,6 +296,8 @@ async def read_with_session(load):
                 except MalformedCookies:
                     cookies = []
                 except (browser.BrowserError, TimeoutError):
+                    if not retry_on_timeout:
+                        raise
                     route_cookie = await webvpn_cas.probe_healthy_route()
                     if route_cookie is None:
                         raise
@@ -306,15 +312,16 @@ async def read_with_session(load):
             return await load(context, root)
 
 
-async def read_in_browser(context, root, path, parameters):
+async def read_in_browser(context, root, path, parameters, *, base=FORUM, data=None, post=False):
     path_to_token = token_file(root)
     if not path_to_token.exists():
         await use_stored_forum_login(context, root)
     access, refresh = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
-    url = f"{FORUM}{path}?{urlencode(parameters)}"
-    status, payload = await with_vpn(context, root, url, token=access)
-    if status == 200:
-        if isinstance(payload, list):
+    query = urlencode(parameters) if parameters else ""
+    url = f"{base}{path}?{query}" if query else f"{base}{path}"
+    status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
+    if status in (200, 201):
+        if isinstance(payload, (list, dict)):
             await remember_vpn(context, root)
         return payload
     status, refreshed = await with_vpn(context, root, AUTH + "/refresh", token=refresh, post=True)
@@ -324,9 +331,9 @@ async def read_in_browser(context, root, path, parameters):
     else:
         save_token(path_to_token, refreshed)
         access, _ = tokens(refreshed)
-    status, payload = await with_vpn(context, root, url, token=access)
+    status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
     if status == 401:
         raise SourceError("login_required", MISSING_FORUM)
-    if isinstance(payload, list):
+    if isinstance(payload, (list, dict)):
         await remember_vpn(context, root)
     return payload

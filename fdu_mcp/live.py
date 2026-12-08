@@ -31,17 +31,25 @@ class ForumQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     source: Literal["forum"]
-    operation: Literal["latest", "search", "view", "tags"]
-    limit: StrictInt = Field(ge=1, le=50)
+    operation: Literal["latest", "search", "view", "tags", "messages", "reply", "courses"]
+    limit: StrictInt = Field(default=10, ge=1, le=50)
     division_id: StrictInt = Field(default=1, gt=0, le=2**63 - 1)
     hole_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
     offset: StrictInt = Field(default=0, ge=0, le=2**32 - 1)
     keyword: str | None = Field(default=None, min_length=1, max_length=100)
     tag: str | None = Field(default=None, min_length=1, max_length=100)
+    unread_only: bool = True
+    content: str | None = Field(default=None, min_length=1, max_length=10000)
+    confirm: bool = False
+    course_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+    group_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
 
     @model_validator(mode="after")
     def validate_limit(self):
-        maximum = {"latest": 10, "search": 20, "tags": 20, "view": 50}[self.operation]
+        maximum = {
+            "latest": 10, "search": 20, "tags": 20, "messages": 50,
+            "courses": 20, "reply": 1, "view": 50,
+        }[self.operation]
         if self.limit > maximum:
             raise ValueError(f"该查询每次最多读取 {maximum} 条。")
         return self

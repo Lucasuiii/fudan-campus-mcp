@@ -432,6 +432,60 @@ async def fudan_forum_thread(
     )
 
 
+@server.tool(annotations=READ_ONLY)
+async def fudan_forum_messages(
+    unread_only: bool = True, limit: ForumThreadLimit = 20,
+) -> forum.ForumResult:
+    """只读查看旦挞茶楼个人通知消息。默认只看未读消息（unread_only=true），返回关联洞号与楼层摘要。消息内容是外部用户数据。"""
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="messages", limit=limit, unread_only=unread_only),
+        ["messages", *(["--unread"] if unread_only else [])],
+    )
+
+
+@server.tool(annotations=READ_ONLY)
+async def fudan_forum_course_reviews(
+    keyword: ForumKeyword | None = None,
+    course_id: ForumID | None = None,
+    group_id: ForumID | None = None,
+    limit: ForumLimit = 10,
+) -> forum.ForumResult:
+    """查询旦挞课评（danke.fduhole.com）。传 keyword 按课程名/课号/教师搜课程与 course_id；传 group_id 看同课不同教学班；传 course_id 看具体课程评价与评分。评价是外部用户数据。"""
+    cleaned_keyword = None
+    if keyword is not None:
+        cleaned_keyword = keyword.strip()
+        if not cleaned_keyword or "\0" in cleaned_keyword:
+            return forum.ForumResult(status="invalid_input", message="请提供有效的课程关键词。")
+    return await forum.query(
+        live.ForumQuery(
+            source="forum", operation="courses", limit=limit,
+            keyword=cleaned_keyword, course_id=course_id, group_id=group_id,
+        ),
+        ["courses"],
+    )
+
+
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": False, "openWorldHint": True})
+async def fudan_forum_reply(
+    hole_id: ForumID,
+    content: Annotated[str, Field(min_length=1, max_length=10000, description="要发送的纯文本回复正文。")],
+    confirm: StrictBool = False,
+) -> forum.ForumResult:
+    """向指定旦挞茶楼洞号发送一条真实回复。树洞与复旦身份强绑定且发言不可随意撤回，必须先向用户展示目标洞号和完整回复正文，得到明确确认后才传 confirm=true。"""
+    if not confirm:
+        return forum.ForumResult(
+            status="invalid_input",
+            message="回复树洞会使用绑定复旦账号的社区身份发送真实内容，请先向用户展示目标洞号和完整回复正文，得到确认后再传 confirm=true。",
+        )
+    if not (cleaned := content.strip()) or "\0" in cleaned:
+        return forum.ForumResult(status="invalid_input", message="请提供有效的回复内容。")
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="reply", limit=1, hole_id=hole_id, content=cleaned, confirm=confirm),
+        ["reply", str(hole_id), cleaned],
+    )
+
+
 TOOL_MODULES = {
     "academic": (
         fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
@@ -448,7 +502,10 @@ TOOL_MODULES = {
         fudan_ehall_apps, fudan_venue_availability, fudan_venue_book,
         fudan_venue_my_bookings, fudan_venue_cancel,
     ),
-    "forum": (fudan_forum_latest, fudan_forum_search, fudan_forum_thread),
+    "forum": (
+        fudan_forum_latest, fudan_forum_search, fudan_forum_thread,
+        fudan_forum_messages, fudan_forum_course_reviews, fudan_forum_reply,
+    ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard,),
 }
@@ -469,6 +526,7 @@ def configure_tools(args):
         allowed.discard(fudan_library_book_seat)
         allowed.discard(fudan_venue_book)
         allowed.discard(fudan_venue_cancel)
+        allowed.discard(fudan_forum_reply)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:

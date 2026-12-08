@@ -42,6 +42,9 @@ TOOLS = {
     "fudan_forum_latest": {},
     "fudan_forum_search": {"keyword": "虚构关键词"},
     "fudan_forum_thread": {"hole_id": 123},
+    "fudan_forum_messages": {},
+    "fudan_forum_course_reviews": {"keyword": "高等数学"},
+    "fudan_forum_reply": {"hole_id": 123, "content": "虚构回复", "confirm": False},
     "fudan_library_seats": {"day": "2042-09-08"},
     "fudan_library_book_seat": {
         "day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00",
@@ -70,7 +73,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
               "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
-              "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread"}),
+              "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread",
+              "fudan_forum_messages", "fudan_forum_course_reviews"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
             (["--read-only", "--module", "ecard"], {"fudan_ecard"}),
@@ -134,7 +138,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                                      TOOLS.keys() | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"})
                     for tool in listed.tools:
                         booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
-                                                "fudan_venue_cancel"}
+                                                "fudan_venue_cancel", "fudan_forum_reply"}
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)
                         self.assertTrue(tool.outputSchema)
                         if tool.name == "fudan_jw_notices":
