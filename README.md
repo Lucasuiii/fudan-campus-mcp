@@ -123,8 +123,8 @@
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
-| `fudan_forum_latest` | `division_id`（默认 1）, `limit`（默认 5，上限 10） | 只读 | 旦挞茶楼按最近回复活动排序读取最新帖子 |
-| `fudan_forum_search` | `keyword`, `limit`（默认 5，上限 20） | 只读 | 旦挞茶楼关键词搜索，返回楼层摘要与洞号 |
+| `fudan_forum_latest` | `division_id`（默认 1）, `limit`（默认 5，上限 10）, `tag`（可选） | 只读 | 旦挞茶楼按最近回复活动排序读取最新帖子，支持按精确标签筛选并展示帖子标签 |
+| `fudan_forum_search` | `keyword`, `limit`（默认 5，上限 20）, `scope` (`content`/`tags`) | 只读 | 旦挞茶楼搜正文或搜标签（`scope=tags` 按关键词检索标签名与热度） |
 | `fudan_forum_thread` | `hole_id`, `limit`（默认 30，上限 50）, `offset` | 只读 | 旦挞茶楼单洞楼层分页读取（自动合并后端分页；首楼上限 20000 字，其余楼层节选上限 2000 字） |
 
 ### 6. 学生云邮箱（`mail` 模块 · 3 项）
