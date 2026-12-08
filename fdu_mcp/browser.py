@@ -227,7 +227,7 @@ class _IdleBrowserPool:
     timer: asyncio.Task | None = None
 
     def _cancel_timer(self):
-        if self.timer is not None and not self.timer.done():
+        if self.timer is not None and self.timer is not asyncio.current_task() and not self.timer.done():
             self.timer.cancel()
         self.timer = None
 
@@ -265,7 +265,7 @@ _idle_pool: _IdleBrowserPool | None = None
 
 
 @asynccontextmanager
-async def idle_browser_pool(idle_seconds: float = 120.0):
+async def idle_browser_pool(idle_seconds: float = 30.0):
     """Keep reusable headless contexts briefly warm inside `serve`, reclaiming after idle."""
     global _idle_pool
     pool = _IdleBrowserPool(idle_seconds=idle_seconds)
@@ -328,14 +328,15 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
     profile = root / "chromium"
     if not manual and not profile.exists():
         raise login_required()
-    profile = prepare_browser(root)
     pool = _idle_pool
     if reusable and not manual and pool is not None:
-        key = (str(root), tuple(extra_args), user_agent)
+        profile_stat = profile.stat()
+        key = (str(root), profile_stat.st_dev, profile_stat.st_ino, tuple(extra_args), user_agent)
         async with pool.lock:
             pool._cancel_timer()
             if pool.key != key or pool.context is None:
                 await pool.close_current()
+                profile = prepare_browser(root)
                 pcm = async_playwright()
                 playwright = await pcm.__aenter__()
                 try:
@@ -363,6 +364,9 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
                     pool.schedule_reclaim()
         return
 
+    # A pooled context owns the same persistent profile even when idle.
+    await discard_pooled_browser()
+    profile = prepare_browser(root)
     async with async_playwright() as playwright:
         kwargs = _launch_options(profile, manual=manual, extra_args=extra_args, user_agent=user_agent)
         context = await playwright.chromium.launch_persistent_context(**kwargs)
