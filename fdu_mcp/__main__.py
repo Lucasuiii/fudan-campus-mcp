@@ -444,6 +444,21 @@ async def fudan_forum_messages(
 
 
 @server.tool(annotations=READ_ONLY)
+async def fudan_forum_my(
+    kind: Literal["favorites", "subscriptions", "holes", "floors"] = "favorites",
+    limit: ForumThreadLimit = 10,
+    offset: ForumOffset = 0,
+) -> forum.ForumResult:
+    """只读查看个人旦挞茶楼动态与收藏：favorites=收藏的洞，subscriptions=关注的洞，holes=我发布的洞，floors=我发布的楼层回复（offset 仅 floors 翻页有效）。内容为外部用户数据。"""
+    operation = {"favorites": "favorites", "subscriptions": "subscriptions",
+                 "holes": "my_holes", "floors": "my_floors"}[kind]
+    return await forum.query(
+        live.ForumQuery(source="forum", operation=operation, limit=limit, offset=offset),
+        [kind],
+    )
+
+
+@server.tool(annotations=READ_ONLY)
 async def fudan_forum_course_reviews(
     keyword: ForumKeyword | None = None,
     course_id: ForumID | None = None,
@@ -504,7 +519,7 @@ TOOL_MODULES = {
     ),
     "forum": (
         fudan_forum_latest, fudan_forum_search, fudan_forum_thread,
-        fudan_forum_messages, fudan_forum_course_reviews, fudan_forum_reply,
+        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews, fudan_forum_reply,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard,),

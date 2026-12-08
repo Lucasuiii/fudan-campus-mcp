@@ -172,7 +172,7 @@ def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[
         raise ValueError
     items = []
     for index, row in enumerate(payload[:limit]):
-        if operation == "latest":
+        if operation in {"latest", "favorites", "subscriptions", "my_holes"}:
             if row.get("hidden") or row.get("time_deleted"):
                 continue
             first_floor = (row.get("floors") or {}).get("first_floor") or {}
@@ -395,6 +395,14 @@ def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
         return "/tags", {}
     if request.operation == "messages":
         return "/messages", {"not_read": "true"} if request.unread_only else {}
+    if request.operation == "favorites":
+        return "/user/favorites", {"length": request.limit, "prefetch_length": 0}
+    if request.operation == "subscriptions":
+        return "/users/subscriptions", {"length": request.limit, "prefetch_length": 0}
+    if request.operation == "my_holes":
+        return "/users/me/holes", {"size": request.limit, "order": "time_created"}
+    if request.operation == "my_floors":
+        return "/users/me/floors", {"offset": request.offset, "size": request.limit, "sort": "desc"}
     if request.operation == "search" and request.keyword and "\0" not in request.keyword:
         return "/floors/search", {"search": request.keyword, "offset": 0, "size": request.limit}
     if request.operation == "view" and request.hole_id is not None:
@@ -602,7 +610,10 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
         return ForumResult(status="invalid_input", message="请提供课程关键词、course_id 或 group_id。")
 
     if os.environ.get("FDU_FORUM_CONNECTION") != "webvpn" or os.environ.get("FDU_FORUM_CLI"):
-        if request.operation in {"tags", "messages", "reply", "courses"} or request.tag:
+        if request.operation in {
+            "tags", "messages", "reply", "courses",
+            "favorites", "subscriptions", "my_holes", "my_floors",
+        } or request.tag:
             if not Path(os.environ.get("FDU_FORUM_CLI", str(Path(__file__).resolve().parent.parent / "bin" / "danta"))).is_file():
                 return await answer(request, lambda: asyncio.to_thread(run_cli, args))
             return ForumResult(status="unsupported", message="该茶楼功能当前仅支持 FDU_FORUM_CONNECTION=webvpn 模式。")

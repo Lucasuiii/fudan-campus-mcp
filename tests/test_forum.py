@@ -11,6 +11,7 @@ from fdu_mcp.__main__ import (
     fudan_forum_course_reviews,
     fudan_forum_latest,
     fudan_forum_messages,
+    fudan_forum_my,
     fudan_forum_reply,
     fudan_forum_search,
     fudan_forum_thread,
@@ -135,6 +136,10 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         )
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/tags")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/messages?not_read=true")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/user/favorites?length=5&prefetch_length=0")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/subscriptions?length=5&prefetch_length=0")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/holes?size=5&order=time_created")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/floors?offset=0&size=5&sort=desc")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes/32/floors", method="POST", data={"content": "ok"})
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses")
@@ -146,13 +151,14 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             ("GET", campus_gateway.TIMETABLE + "?url=https://example.invalid/"),
             ("GET", campus_gateway.FORUM + "/tags?search=x"),
             ("GET", campus_gateway.FORUM + "/messages?bad=1"),
+            ("GET", campus_gateway.FORUM + "/users/me/holes?bad=1"),
             ("GET", campus_gateway.DANKE + "/courses/1/unknown"),
             ("POST", campus_gateway.TIMETABLE),
             ("POST", campus_gateway.FORUM + "/holes"),
         ):
             with self.assertRaises(SourceError):
                 await campus_gateway.fetch(context, target, method=method)
-        self.assertEqual(context.request.fetch.await_count, 8)
+        self.assertEqual(context.request.fetch.await_count, 12)
 
     async def test_gateway_restore_filters_expired_and_other_domains(self):
         active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
@@ -370,3 +376,29 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(forum_vpn, "read_with_session", AsyncMock(return_value={"id": 1})) as runner:
             await forum_vpn.read("/holes/32/floors", {}, data={"content": "x"}, post=True)
         self.assertFalse(runner.await_args.kwargs["retry_on_timeout"])
+
+    async def test_forum_my_covers_favorites_subscriptions_holes_and_floors(self):
+        hole = {
+            "id": 77, "division_id": 1, "time_created": "c", "time_updated": "u",
+            "tags": [{"name": "收藏tag"}], "floors": {"first_floor": {"content": "首" * 3000}},
+        }
+        floor = {"id": 888, "hole_id": 77, "ranking": 2, "content": "回" * 2500, "time_created": "c2"}
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(side_effect=[
+                    [hole], [hole], [hole], [floor],
+                ])) as fetch:
+            favs = await fudan_forum_my("favorites", limit=5)
+            subs = await fudan_forum_my("subscriptions", limit=5)
+            holes = await fudan_forum_my("holes", limit=5)
+            floors = await fudan_forum_my("floors", limit=5, offset=10)
+        self.assertEqual([c.args for c in fetch.await_args_list], [
+            ("/user/favorites", {"length": 5, "prefetch_length": 0}),
+            ("/users/subscriptions", {"length": 5, "prefetch_length": 0}),
+            ("/users/me/holes", {"size": 5, "order": "time_created"}),
+            ("/users/me/floors", {"offset": 10, "size": 5, "sort": "desc"}),
+        ])
+        self.assertFalse(favs.items[0].truncated)
+        self.assertEqual(subs.items[0].tags, ["收藏tag"])
+        self.assertEqual(holes.items[0].hole_id, 77)
+        self.assertEqual((floors.items[0].floor_id, floors.items[0].truncated), (888, True))

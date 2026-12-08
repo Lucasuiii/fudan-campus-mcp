@@ -31,7 +31,10 @@ class ForumQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     source: Literal["forum"]
-    operation: Literal["latest", "search", "view", "tags", "messages", "reply", "courses"]
+    operation: Literal[
+        "latest", "search", "view", "tags", "messages", "reply", "courses",
+        "favorites", "subscriptions", "my_holes", "my_floors",
+    ]
     limit: StrictInt = Field(default=10, ge=1, le=50)
     division_id: StrictInt = Field(default=1, gt=0, le=2**63 - 1)
     hole_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -49,6 +52,7 @@ class ForumQuery(BaseModel):
         maximum = {
             "latest": 10, "search": 20, "tags": 20, "messages": 50,
             "courses": 20, "reply": 1, "view": 50,
+            "favorites": 50, "subscriptions": 50, "my_holes": 50, "my_floors": 50,
         }[self.operation]
         if self.limit > maximum:
             raise ValueError(f"该查询每次最多读取 {maximum} 条。")
