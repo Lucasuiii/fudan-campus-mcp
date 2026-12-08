@@ -56,20 +56,20 @@
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **41 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
+服务端共提供 **36 项工具**，划分为 `academic`、`campus`、`ecard`、`forum`、`mail` 五个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
-| **`academic`** | 20 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
+| **`academic`** | 17 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/动态/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
 | **`campus`** | 12 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 3 写入（预约与取消均需二次确认） |
-| **`ecard`** | 3 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
+| **`ecard`** | 1 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
 | **`forum`** | 3 | 旦挞茶楼最新帖（按最近回复排序）、关键词搜索与单洞楼层分页读取 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 全部只读 |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
 
 <details>
-<summary><strong>点击展开全部 41 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 36 项工具明细（含参数与数据源说明）</strong></summary>
 
-### 1. 教务与日程（`academic` 模块 · 14 项）
+### 1. 教务与日程（`academic` 模块 · 13 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
@@ -84,19 +84,16 @@
 | `fudan_jw_grades` | `semester_id`（可选）, `include_rank`（默认 `true`）, `rank_start_semester`, `rank_end_semester` | 只读 | 本科各学期课程成绩、学分、绩点、加权 GPA，以及官方实时 GPA、院系排名、专业排名与学期区间排名 |
 | `fudan_jw_curriculum` | 无 | 只读 | 个人本科培养方案完成情况（各模块应修/已修/尚需学分及修读明细） |
 | `fudan_jw_notices` | `keyword`, `since`, `limit`, `pages`（最多 5 页） | 只读 | 教务处公开通知列表（**无需登录**），返回标题、日期与原文链接 |
-| `fudan_jw_notice_detail` | `url` | 只读 | 教务通知正文与同站附件链接（部分正文需 UIS 登录） |
 | `fudan_school_notices` | `source`（可选）, `keyword`, `limit` | 只读 | 免登录查全校 42 个部门与院系官网通知（含未来信息创新学院、研究生院、总务处等）；留空返回全部支持来源 |
-| `fudan_school_notice_detail` | `url` | 只读 | 免登录读取支持来源中的公开通知正文、发布日期与附件链接 |
+| `fudan_school_notice_detail` | `url` | 只读 | 读取教务处及全校 42 个部门/院系官网通知正文、发布日期与附件链接（部分教务处正文必要时复用 UIS） |
 
-### 2. eLearning / Canvas（`academic` 模块 · 6 项）
+### 2. eLearning / Canvas（`academic` 模块 · 4 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
 | `fudan_elearning_courses` | 无 | 只读 | 列出当前账号在 eLearning 的课程与 `course_id` |
-| `fudan_elearning_assignments` | `course_id` | 只读 | 指定课程的作业列表与北京时间截止时间 |
+| `fudan_elearning_course_updates` | `course_id`, `kind` (`all`/`assignments`/`announcements`), `since`（可选） | 只读 | 查课程近期动态（默认近 7 天公告与更新作业）、全部作业或课程公告 |
 | `fudan_elearning_assignment_detail` | `course_id`, `assignment_id` | 只读 | 作业详细说明、提交方式、开放/关闭时间、可提交状态与附件 |
-| `fudan_elearning_announcements` | `course_id`, `since`（可选） | 只读 | 课程公告与纯文本摘要 |
-| `fudan_elearning_course_updates` | `course_id`, `since`（默认近 7 天） | 只读 | 合并查询指定课程近期公告与更新的作业 |
 | `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
 
 ### 3. 校园空间与生活（`campus` 模块 · 12 项）
@@ -116,13 +113,11 @@
 | `fudan_venue_my_bookings` | `size` | 只读 | 本人体育场馆预约记录：预约号、场馆、场地、时段、状态与是否可取消 |
 | `fudan_venue_cancel` | `appointment_id`, `confirm` | **写入** | 取消一条体育场馆预约；只取消当前仍可取消的时段，必须传 `confirm=true` |
 
-### 4. 校园一卡通（`ecard` 模块 · 3 项）
+### 4. 校园一卡通（`ecard` 模块 · 1 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
-| `fudan_ecard_balance` | 无 | 只读 | 复旦校园一卡通实时余额、卡状态、可用校区与有效期（`my.fudan.edu.cn`） |
-| `fudan_ecard_transactions` | `start_day`, `end_day`, `page`（默认 1）, `pages`（默认 3，上限 10） | 只读 | 复旦校园一卡通「消费查询」，返回北京时间、交易类型、商户、人民币金额与收支方向；默认查近 30 个自然日，支持 `next_page` 续查（详见 [deploy/ecard.md](deploy/ecard.md)） |
-| `fudan_ecard_summary` | `start_day`, `end_day`, `group_by`, `top_merchants` | 只读 | 按月或按日统计校园卡总支出、总充值、退款与常消费商户排行（默认近 90 天） |
+| `fudan_ecard` | `action` (`balance`/`transactions`/`summary`), `start_day`, `end_day`, `page`, `pages`, `group_by`, `top_merchants` | 只读 | 查实时余额与卡状态（`balance`）、消费/充值/退款流水（`transactions`，默认近 30 天）或按月/日消费趋势与常消费商户汇总（`summary`，默认近 90 天） |
 
 ### 5. 旦挞茶楼（`forum` 模块 · 3 项）
 
@@ -207,20 +202,19 @@ uv run --no-sync python -m fdu_mcp login
 
 | 使用场景 | 启动命令 | 暴露工具数 | 适用情况 |
 | :--- | :--- | :---: | :--- |
-| **只读 · 仅教务与 eLearning** | `./deploy/stdio --module academic` | 20 | **最推荐新手起步**，工具少、上下文占用低 |
-| **只读 · 教务 + 校园空间** | `./deploy/stdio --module academic --module campus` | 29 | 需查空教室、图书馆空座、食堂人流与体育馆可约时段 |
-| **只读 · 默认入口（含茶楼）** | `./deploy/stdio`（未传 `--module`） | 32 | 开放教务 + 校园空间 + 旦挞茶楼全部只读工具 |
-| **只读 · 仅旦挞茶楼** | `./deploy/stdio --module forum` | 3 | 仅使用茶楼最新帖、搜索与读洞 |
-| **只读 · 默认 + 校园一卡通** | `./deploy/stdio --ecard` | 35 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
-| **只读 · 仅校园一卡通** | `./deploy/stdio --module ecard` | 3 | 只查饭卡余额、流水与消费汇总 |
-| **只读 · 含邮箱与饭卡** | `./deploy/stdio --student-mail --ecard` | 37 | 开放全部只读工具（不加 `--ecard` 时为 34 项） |
-| **读写 · 含预约与取消** | `uv run --no-sync python -m fdu_mcp serve` | 35 | 需要 Agent 帮忙预约图书馆座位或预约/取消体育场馆（均需 `confirm=true`） |
-| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 41 | 开放全部查询 + 图书馆/体育馆预约与取消 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 38 项） |
-| **极简 · 仅课表与考试** | `uv run --no-sync python -m fdu_mcp serve --course-only` | 2 | 只保留周课表与考试查询 |
+| **只读 · 仅教务与 eLearning** | `uv run --no-sync python -m fdu_mcp serve --read-only --module academic` | 17 | **最推荐新手起步**，工具少、上下文占用低 |
+| **只读 · 教务 + 校园空间** | `uv run --no-sync python -m fdu_mcp serve --read-only --module academic --module campus` | 26 | 需查空教室、图书馆空座、食堂人流与体育馆可约时段 |
+| **只读 · 默认入口（含茶楼）** | `uv run --no-sync python -m fdu_mcp serve --read-only` | 29 | 开放教务 + 校园空间 + 旦挞茶楼全部只读工具 |
+| **只读 · 仅旦挞茶楼** | `uv run --no-sync python -m fdu_mcp serve --read-only --module forum` | 3 | 仅使用茶楼最新帖、搜索与读洞 |
+| **只读 · 默认 + 校园一卡通** | `uv run --no-sync python -m fdu_mcp serve --read-only --ecard` | 30 | 在默认只读入口上增开校园一卡通余额、流水与汇总 |
+| **只读 · 仅校园一卡通** | `uv run --no-sync python -m fdu_mcp serve --read-only --module ecard` | 1 | 只查饭卡余额、流水与消费汇总 |
+| **只读 · 含邮箱与饭卡** | `uv run --no-sync python -m fdu_mcp serve --read-only --student-mail --ecard` | 32 | 开放全部只读工具（不加 `--ecard` 时为 31 项） |
+| **读写 · 含预约与取消** | `uv run --no-sync python -m fdu_mcp serve` | 32 | 需要 Agent 帮忙预约图书馆座位或预约/取消体育场馆（均需 `confirm=true`） |
+| **读写 · 全功能（含发信与饭卡）** | `uv run --no-sync python -m fdu_mcp serve --student-mail --ecard` | 36 | 开放全部查询 + 图书馆/体育馆预约与取消 + 邮箱收发 + 校园卡（不加 `--ecard` 时为 35 项） |
 
-Windows 安装 Google Chrome 后，可在项目目录用 `.\deploy\stdio.cmd` 启动只读 MCP，参数与表中相同。首次登录请使用上面的通用命令。
+Windows 安装 Google Chrome 后，可在项目目录用 `.\deploy\stdio.cmd` 启动，参数与表中相同。首次登录请使用上面的通用命令。
 
-> **原理提示**：[deploy/stdio](deploy/stdio) 默认带有 `--read-only` 参数，会自动屏蔽图书馆/体育场馆预约取消与邮件发送工具。需要写入能力时，请直接调用 `.venv/bin/python -m fdu_mcp serve`（或通过 `uv run --no-sync` 调用）。
+> **原理提示**：[deploy/stdio](deploy/stdio) 默认以 `serve --student-mail` 启动；若需严格只读，请在客户端配置中追加 `--read-only`，会自动屏蔽图书馆/体育场馆预约取消与邮件发送工具。
 
 ---
 
@@ -268,14 +262,14 @@ ChatGPT / Dot  ──▶  OpenAI Secure MCP Tunnel  ──▶  自托管主机�
 直接使用命令行注册（推荐先从只读 `academic` 模块或完整只读入口开始）：
 
 ```sh
-# 只读模式（教务 + 校园空间，19 个工具）
+# 默认入口（含教务、校园空间、茶楼与邮箱，35 个工具；加 --read-only 为 31 个）
 claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio
 
-# 若只需教务与 eLearning（16 个工具）
+# 若只需教务与 eLearning（17 个工具）
 claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic
 
-# 全功能读写模式（含图书馆预约与邮箱，需提前完成对应配置）
-claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/.venv/bin/python -m fdu_mcp serve --student-mail
+# 全功能读写模式（含图书馆/体育馆预约、邮箱与校园卡，36 个工具）
+claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/.venv/bin/python -m fdu_mcp serve --student-mail --ecard
 ```
 
 或者在项目根目录创建 `.mcp.json`（与团队或跨工具共享时注意不要提交个人路径）：
