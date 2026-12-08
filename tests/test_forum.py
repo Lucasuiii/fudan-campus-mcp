@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fdu_mcp import campus_gateway, forum, live
-from fdu_mcp.__main__ import fudan_forum_search, fudan_forum_thread
+from fdu_mcp.__main__ import fudan_forum_latest, fudan_forum_search, fudan_forum_thread
 from fdu_mcp import forum_vpn
 from fdu_mcp.parsers import SourceError
 
@@ -126,16 +126,19 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         context.request.fetch.assert_awaited_once_with(
             url, method="GET", headers=None, data=None, max_redirects=0, timeout=12000,
         )
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/tags")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数")
         for method, target in (
             ("GET", "https://example.invalid/"),
             ("GET", "https://webvpn.fudan.edu.cn/http/unregistered/"),
             ("GET", campus_gateway.TIMETABLE + "?url=https://example.invalid/"),
+            ("GET", campus_gateway.FORUM + "/tags?search=x"),
             ("POST", campus_gateway.TIMETABLE),
             ("POST", campus_gateway.FORUM + "/holes"),
         ):
             with self.assertRaises(SourceError):
                 await campus_gateway.fetch(context, target, method=method)
-        context.request.fetch.assert_awaited_once()
+        self.assertEqual(context.request.fetch.await_count, 3)
 
     async def test_gateway_restore_filters_expired_and_other_domains(self):
         active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
@@ -253,3 +256,36 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen_routes, ["dead-node", "healthy-node"])
             saved = json.loads(cache.read_text(encoding="utf-8"))
             self.assertEqual(next(c["value"] for c in saved if c["name"] == "route"), "healthy-node")
+
+    async def test_latest_supports_tag_filter_and_exposes_post_tags(self):
+        sample = [{
+            "id": 99, "division_id": 1, "time_created": "c", "time_updated": "u",
+            "tags": [{"id": 1, "name": "高数"}, {"id": 2, "name": "提问"}],
+            "floors": {"first_floor": {"content": "题目求助"}},
+        }]
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(return_value=sample)) as fetch:
+            result = await fudan_forum_latest(1, 5, tag=" 高数 ")
+        fetch.assert_awaited_once_with("/holes", {"division_id": 1, "length": 5, "order": forum.ACTIVITY_ORDER, "tag": "高数"})
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.items[0].tags, ["高数", "提问"])
+
+    async def test_search_tags_ranks_and_caches_tag_catalog(self):
+        catalog = [
+            {"id": 10, "name": "高数A", "temperature": 500, "nsfw": False},
+            {"id": 11, "name": "高数", "temperature": 100, "nsfw": False},
+            {"id": 12, "name": "大学高数", "temperature": 900, "nsfw": False},
+            {"id": 13, "name": "恋爱", "temperature": 9999, "nsfw": False},
+        ]
+        with TemporaryDirectory() as directory, \
+                patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+                patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(return_value=catalog)) as fetch:
+            first = await fudan_forum_search("高数", limit=5, scope="tags")
+            second = await fudan_forum_search("大学", limit=5, scope="tags")
+            self.assertTrue((Path(directory) / "forum" / forum.TAGS_CACHE).is_file())
+        fetch.assert_awaited_once_with("/tags", {})
+        self.assertEqual([tag.name for tag in first.tags], ["高数", "高数A", "大学高数"])
+        self.assertEqual([tag.name for tag in second.tags], ["大学高数"])

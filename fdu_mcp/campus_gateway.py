@@ -30,7 +30,8 @@ async def fetch(context, url, *, method="GET", headers=None, data=None):
         allowed = path in (AUTH_PATH + "/login", AUTH_PATH + "/refresh") and not keys
     elif method == "GET":
         allowed = (
-            (path == FORUM_PATH + "/holes" and keys <= {"division_id", "length", "order"})
+            (path == FORUM_PATH + "/holes" and keys <= {"division_id", "length", "order", "tag"})
+            or (path == FORUM_PATH + "/tags" and not keys)
             or (path == FORUM_PATH + "/floors/search" and keys <= {"search", "offset", "size"})
             or (THREAD_PATH.fullmatch(path) is not None and keys <= {"offset", "size"})
             or (path == TIMETABLE_PATH and keys <= {"b", "building", "c", "p", "day"})

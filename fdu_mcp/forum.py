@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from contextlib import suppress
 from datetime import datetime
+from time import time
 
 if sys.platform != "win32":
     import fcntl
@@ -20,6 +22,15 @@ SOURCE = "旦挞 · 茶楼"
 MAX_TEXT = 2000
 MAX_FIRST_FLOOR_TEXT = 20000
 ACTIVITY_ORDER = "time_updated"
+TAGS_CACHE = "tags-cache.json"
+TAGS_CACHE_TTL = 6 * 60 * 60
+
+
+class Tag(BaseModel):
+    id: int | None = None
+    name: str
+    temperature: int | None = None
+    nsfw: bool = False
 
 
 class Post(BaseModel):
@@ -28,6 +39,7 @@ class Post(BaseModel):
     division_id: int | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    tags: list[str] | None = None
     excerpt: str | None = None
     truncated: bool = False
 
@@ -38,6 +50,7 @@ class ForumResult(BaseModel):
     message: str
     fetched_at: datetime | None = None
     items: list[Post] | None = None
+    tags: list[Tag] | None = None
 
 
 def run_cli(args: list[str]) -> object:
@@ -104,9 +117,14 @@ def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[
                 continue
             first_floor = (row.get("floors") or {}).get("first_floor") or {}
             content = None if first_floor.get("deleted") else first_floor.get("content")
+            raw_tags = row.get("tags") or []
+            tag_names = [
+                str(entry["name"]) for entry in raw_tags
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            ]
             items.append(Post(hole_id=row["id"], division_id=row["division_id"],
                               created_at=row.get("time_created"), updated_at=row.get("time_updated"),
-                              **excerpt(content, MAX_FIRST_FLOOR_TEXT)))
+                              tags=tag_names or None, **excerpt(content, MAX_FIRST_FLOOR_TEXT)))
         elif not row.get("deleted"):
             ranking = row.get("ranking")
             is_first = ranking == 0 or (ranking is None and operation == "view" and offset == 0 and index == 0)
@@ -116,9 +134,66 @@ def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[
     return items
 
 
+def read_tags(payload, keyword: str, limit: int) -> list[Tag]:
+    if not isinstance(payload, list):
+        raise ValueError
+    needle = keyword.strip().casefold()
+    if not needle or "\0" in needle:
+        raise SourceError("invalid_input", "请提供有效的标签搜索关键词。")
+    matches = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if not isinstance(name, str) or needle not in name.casefold():
+            continue
+        raw_id = row.get("tag_id", row.get("id"))
+        raw_temp = row.get("temperature")
+        matches.append(Tag(
+            id=int(raw_id) if isinstance(raw_id, int) else None,
+            name=name,
+            temperature=int(raw_temp) if isinstance(raw_temp, int) else None,
+            nsfw=bool(row.get("nsfw")),
+        ))
+    matches.sort(key=lambda tag: (
+        tag.name.casefold() != needle,
+        not tag.name.casefold().startswith(needle),
+        -(tag.temperature or 0),
+        tag.name,
+    ))
+    return matches[:limit]
+
+
+def _read_cached_tags(root: Path) -> list | None:
+    path = root / "forum" / TAGS_CACHE
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        saved_at = float(payload["fetched_at"])
+        rows = payload["tags"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(rows, list) or not (0 <= time() - saved_at < TAGS_CACHE_TTL):
+        return None
+    return rows
+
+
+def _write_cached_tags(root: Path, rows: list) -> None:
+    folder = root / "forum"
+    browser.private_dir(folder)
+    with suppress(OSError):
+        forum_vpn.save_private_json(folder / TAGS_CACHE, {"fetched_at": time(), "tags": rows})
+
+
 def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
     if request.operation == "latest":
-        return "/holes", {"division_id": request.division_id, "length": request.limit, "order": ACTIVITY_ORDER}
+        params = {"division_id": request.division_id, "length": request.limit, "order": ACTIVITY_ORDER}
+        if request.tag:
+            if "\0" in request.tag:
+                raise SourceError("invalid_input", "请提供有效的标签。")
+            params["tag"] = request.tag
+        return "/holes", params
+    if request.operation == "tags":
+        return "/tags", {}
     if request.operation == "search" and request.keyword and "\0" not in request.keyword:
         return "/floors/search", {"search": request.keyword, "offset": 0, "size": request.limit}
     if request.operation == "view" and request.hole_id is not None:
@@ -128,7 +203,14 @@ def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
 
 async def answer(request: live.ForumQuery, load) -> ForumResult:
     try:
-        items = read_posts(request.operation, await load(), request.limit, offset=request.offset)
+        payload = await load()
+        if request.operation == "tags":
+            tags = read_tags(payload, request.keyword or "", request.limit)
+            return ForumResult(
+                status="ok" if tags else "empty", tags=tags, fetched_at=datetime.now(TZ),
+                message="标签搜索成功。" if tags else "没有匹配的标签。",
+            )
+        items = read_posts(request.operation, payload, request.limit, offset=request.offset)
         return ForumResult(
             status="ok" if items else "empty", items=items, fetched_at=datetime.now(TZ),
             message="查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。",
@@ -141,7 +223,20 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
         return ForumResult(status="structure_changed", message="树洞响应字段无法识别。")
 
 
+async def _load_tags(root: Path, fetch_tags):
+    cached = _read_cached_tags(root)
+    if cached is not None:
+        return cached
+    rows = await fetch_tags()
+    if isinstance(rows, list):
+        _write_cached_tags(root, rows)
+    return rows
+
+
 async def read_from_browser(context, root, request: live.ForumQuery) -> ForumResult:
+    if request.operation == "tags":
+        return await answer(request, lambda: _load_tags(root, lambda: forum_vpn.read_in_browser(context, root, "/tags", {})))
+
     async def read_page(page):
         return await forum_vpn.read_in_browser(context, root, *endpoint(page))
 
@@ -176,6 +271,10 @@ async def load_pages(request, load):
 
 async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
     if os.environ.get("FDU_FORUM_CONNECTION") != "webvpn" or os.environ.get("FDU_FORUM_CLI"):
+        if request.operation == "tags" or request.tag:
+            if not Path(os.environ.get("FDU_FORUM_CLI", str(Path(__file__).resolve().parent.parent / "bin" / "danta"))).is_file():
+                return await answer(request, lambda: asyncio.to_thread(run_cli, args))
+            return ForumResult(status="unsupported", message="茶楼标签查询与按标签筛选仅支持 FDU_FORUM_CONNECTION=webvpn 模式。")
         if request.operation == "view" and request.limit > 10:
             async def read_cli(page):
                 return await asyncio.to_thread(run_cli, ["view", str(page.hole_id), "--limit",
@@ -189,6 +288,11 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
         return ForumResult(status="request_failed", message="无法从 RN 登录浏览器读取树洞。")
     if active is not None:
         return active
+    if request.operation == "tags":
+        return await answer(
+            request,
+            lambda: _load_tags(browser.state_dir(), lambda: forum_vpn.read("/tags", {})),
+        )
     if request.operation == "view" and request.limit > 10:
         try:
             return await forum_vpn.read_with_session(lambda context, root: read_from_browser(context, root, request))
