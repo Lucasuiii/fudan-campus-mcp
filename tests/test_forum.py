@@ -82,8 +82,25 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         request = live.ForumQuery(source="forum", operation="latest", limit=5)
         self.assertEqual(forum.endpoint(request)[1]["order"], "time_updated")
         posts = forum.read_posts("latest", [{"id": 32, "division_id": 1,
-                                             "time_created": "created", "time_updated": "updated"}], 5)
+                                             "time_created": "created", "time_updated": "updated",
+                                             "floors": {"first_floor": {"content": "长首楼" * 2000}}}], 5)
         self.assertEqual((posts[0].created_at, posts[0].updated_at), ("created", "updated"))
+        self.assertFalse(posts[0].truncated)
+        self.assertEqual(len(posts[0].excerpt), 6000)
+
+    def test_first_floor_allows_long_content_while_replies_keep_excerpt_limit(self):
+        long_first = "首" * 6000
+        long_reply = "回" * 2500
+        rows = [
+            {"hole_id": 10, "id": 100, "ranking": 0, "content": long_first},
+            {"hole_id": 10, "id": 101, "ranking": 1, "content": long_reply},
+        ]
+        items = forum.read_posts("view", rows, 10, offset=0)
+        self.assertEqual((items[0].excerpt, items[0].truncated), (long_first, False))
+        self.assertEqual((len(items[1].excerpt), items[1].truncated), (forum.MAX_TEXT, True))
+
+        page2 = forum.read_posts("view", [{"hole_id": 10, "id": 120, "content": long_reply}], 10, offset=20)
+        self.assertEqual((len(page2[0].excerpt), page2[0].truncated), (forum.MAX_TEXT, True))
 
     async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
         with patch.object(forum, "query", new_callable=AsyncMock) as query:

@@ -18,6 +18,7 @@ from .parsers import SourceError, Status, TZ
 
 SOURCE = "旦挞 · 茶楼"
 MAX_TEXT = 2000
+MAX_FIRST_FLOOR_TEXT = 20000
 ACTIVITY_ORDER = "time_updated"
 
 
@@ -85,19 +86,19 @@ def run_cli(args: list[str]) -> object:
         raise SourceError("structure_changed", "旦挞 CLI 未返回可解析的 JSON。") from None
 
 
-def excerpt(content: str | None) -> dict:
+def excerpt(content: str | None, limit: int = MAX_TEXT) -> dict:
     if content is None:
         return {}
-    return {"excerpt": content[:MAX_TEXT], "truncated": len(content) > MAX_TEXT}
+    return {"excerpt": content[:limit], "truncated": len(content) > limit}
 
 
-def read_posts(operation: str, payload, limit: int) -> list[Post]:
+def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[Post]:
     if operation == "view" and isinstance(payload, dict):
         payload = payload["floors"]
     if not isinstance(payload, list):
         raise ValueError
     items = []
-    for row in payload[:limit]:
+    for index, row in enumerate(payload[:limit]):
         if operation == "latest":
             if row.get("hidden") or row.get("time_deleted"):
                 continue
@@ -105,10 +106,13 @@ def read_posts(operation: str, payload, limit: int) -> list[Post]:
             content = None if first_floor.get("deleted") else first_floor.get("content")
             items.append(Post(hole_id=row["id"], division_id=row["division_id"],
                               created_at=row.get("time_created"), updated_at=row.get("time_updated"),
-                              **excerpt(content)))
+                              **excerpt(content, MAX_FIRST_FLOOR_TEXT)))
         elif not row.get("deleted"):
+            ranking = row.get("ranking")
+            is_first = ranking == 0 or (ranking is None and operation == "view" and offset == 0 and index == 0)
+            text_limit = MAX_FIRST_FLOOR_TEXT if is_first else MAX_TEXT
             items.append(Post(hole_id=row["hole_id"], floor_id=row["id"],
-                              created_at=row.get("time_created"), **excerpt(row["content"])))
+                              created_at=row.get("time_created"), **excerpt(row["content"], text_limit)))
     return items
 
 
@@ -124,7 +128,7 @@ def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
 
 async def answer(request: live.ForumQuery, load) -> ForumResult:
     try:
-        items = read_posts(request.operation, await load(), request.limit)
+        items = read_posts(request.operation, await load(), request.limit, offset=request.offset)
         return ForumResult(
             status="ok" if items else "empty", items=items, fetched_at=datetime.now(TZ),
             message="查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。",

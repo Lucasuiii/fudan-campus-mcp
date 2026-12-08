@@ -130,7 +130,7 @@
 | :--- | :--- | :---: | :--- |
 | `fudan_forum_latest` | `division_id`（默认 1）, `limit`（默认 5，上限 10） | 只读 | 旦挞茶楼按最近回复活动排序读取最新帖子 |
 | `fudan_forum_search` | `keyword`, `limit`（默认 5，上限 20） | 只读 | 旦挞茶楼关键词搜索，返回楼层摘要与洞号 |
-| `fudan_forum_thread` | `hole_id`, `limit`（默认 30，上限 50）, `offset` | 只读 | 旦挞茶楼单洞楼层分页读取（自动合并后端分页，单条节选上限 2000 字） |
+| `fudan_forum_thread` | `hole_id`, `limit`（默认 30，上限 50）, `offset` | 只读 | 旦挞茶楼单洞楼层分页读取（自动合并后端分页；首楼上限 20000 字，其余楼层节选上限 2000 字） |
 
 ### 6. 学生云邮箱（`mail` 模块 · 3 项）
 
@@ -495,7 +495,7 @@ sudo /opt/fudan-course-mcp/deploy/rn-credentials-admin.py remove
 1. **WebVPN 直连模式（推荐）**：启动 MCP 时设置环境变量 `FDU_FORUM_CONNECTION=webvpn`，茶楼接口通过复旦 WebVPN 固定路由访问（网关 Cookie 保存在状态目录 `forum/gateway-session.json`，茶楼令牌保存在 `forum/webvpn-token.json`，权限均限制为 `0600`）。
 2. **查看网关会话状态**：运行 `uv run --no-sync python -m fdu_mcp forum-session-status` 可查看网关 Cookie 更新与到期时间（不输出 Cookie 值或凭据）。
 3. **本地 CLI 模式（可选）**：若已在本地安装 `danta` CLI，可将其绝对路径设为 `FDU_FORUM_CLI` 环境变量并初始化 CLI 会话。
-4. 使用前请确认遵守 [旦挞社区服务使用协议](https://danxi.fduhole.com/doc/community-user-agreement)，帖子正文仅作只读数据展示，单条节选上限为 2000 字。
+4. 使用前请确认遵守 [旦挞社区服务使用协议](https://danxi.fduhole.com/doc/community-user-agreement)，帖子正文仅作只读数据展示（首楼上限 20000 字，其余楼层及搜索节选上限 2000 字）。
 
 </details>
 
