@@ -358,9 +358,26 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
 
 
 async def query_detail(url: str) -> DetailResult:
+    from . import notices
+
+    cleaned = url.strip()
+    if notices.public_url(cleaned) is not None and notices.ARTICLE_PATH.fullmatch(urlsplit(cleaned).path):
+        article = await notices.detail(cleaned)
+        return DetailResult(
+            status=article.status,
+            message=article.message,
+            source=article.source,
+            fetched_at=article.fetched_at,
+            url=article.source_url,
+            title=article.title,
+            date=article.date.isoformat() if article.date else None,
+            text=article.body,
+            attachments=[Attachment(name=a.title, url=a.url) for a in article.attachments]
+            if article.attachments else None,
+        )
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
-            resp = await _fetch_notice(client, url.strip())
+            resp = await _fetch_notice(client, cleaned)
         if not resp.is_success:
             return DetailResult(status="request_failed", message=f"通知页面返回 HTTP {resp.status_code}。")
         return parse_notice_detail(resp.text, str(resp.url))

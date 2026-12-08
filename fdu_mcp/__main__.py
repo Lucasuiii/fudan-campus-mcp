@@ -80,33 +80,20 @@ async def fudan_canteen_crowd(campus: Literal["邯郸", "枫林", "江湾", "张
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_ecard_transactions(
+async def fudan_ecard(
+    action: Literal["balance", "transactions", "summary"] = "balance",
     start_day: EcardDay | None = None,
     end_day: EcardDay | None = None,
-    page: Annotated[StrictInt, Field(ge=1, description="学校流水页码，从 1 开始。")] = 1,
-    pages: Annotated[StrictInt, Field(ge=1, le=10, description="从 page 起连续读取的页数上限。")] = 3,
-) -> ecard.Result:
-    """只读查本人复旦校园一卡通消费、充值和退款流水。默认最近 30 个自然日。若有更多记录，用 next_page 继续。金额为人民币元，收支方向另列。"""
-    return await ecard.query(live.EcardQuery(source="ecard", start_day=start_day, end_day=end_day, page=page, pages=pages))
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_ecard_summary(
-    start_day: EcardDay | None = None,
-    end_day: EcardDay | None = None,
+    page: Annotated[StrictInt, Field(ge=1, description="学校流水页码（仅 transactions 有效），从 1 开始。")] = 1,
+    pages: Annotated[StrictInt, Field(ge=1, le=10, description="从 page 起连续读取的页数上限（仅 transactions 有效）。")] = 3,
     group_by: Literal["month", "day"] = "month",
     top_merchants: Annotated[StrictInt, Field(ge=1, le=20)] = 8,
-) -> ecard_summary.Result:
-    """统计本人校园卡支出、充值、退款、按月或按日金额及常消费商户。默认最近 90 天。查询总额和消费趋势优先用此工具，单笔流水另用 fudan_ecard_transactions。partial 表示仅汇总已读页。"""
-    return await ecard_summary.query(live.EcardSummaryQuery(
-        source="ecard_summary", start_day=start_day, end_day=end_day, group_by=group_by, top_merchants=top_merchants,
-    ))
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_ecard_balance() -> ecard_balance.Result:
-    """只读查本人复旦校园一卡通当前实时余额、卡状态、可用校区与有效期。金额为人民币元。"""
-    return await ecard_balance.query(live.EcardBalanceQuery(source="ecard_balance"))
+) -> ecard_summary.EcardResult:
+    """只读查本人复旦校园一卡通。action=balance 查实时余额与卡状态；transactions 查消费/充值/退款流水（默认近 30 天，用 next_page 续查）；summary 按月或按日汇总收支与常消费商户（默认近 90 天）。"""
+    return await ecard_summary.query_unified(
+        action, start_day=start_day, end_day=end_day, page=page, pages=pages,
+        group_by=group_by, top_merchants=top_merchants,
+    )
 
 
 @server.tool(annotations=READ_ONLY)
@@ -165,9 +152,9 @@ async def fudan_school_notices(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_school_notice_detail(
-    url: Annotated[str, Field(min_length=8, max_length=500, description="支持来源中的 HTTPS 通知文章链接，可先通过 fudan_school_notices 查询。")],
+    url: Annotated[str, Field(min_length=8, max_length=500, description="教务处或支持来源中的 HTTPS 通知文章链接，可先通过 fudan_jw_notices 或 fudan_school_notices 查询。")],
 ) -> school_notices.DetailResult:
-    """免登录读取复旦各部门与院系官网通知正文、发布日期与附件链接。"""
+    """读取复旦教务处及各部门/院系官网通知正文、发布日期与附件链接。公开页面无需登录，部分教务处正文必要时复用 UIS。"""
     return await school_notices.query_detail(url=url)
 
 
@@ -247,14 +234,8 @@ async def fudan_jw_notices(
     limit: Annotated[StrictInt, Field(ge=1, le=30)] = 10,
     pages: Annotated[StrictInt, Field(ge=1, le=5)] = 2,
 ) -> notices.Result:
-    """查复旦教务处公开通知。支持按标题关键词、发布日期下限筛选，返回原文链接和扫描范围，无需登录。"""
+    """查复旦教务处公开通知。支持按标题关键词、发布日期下限筛选，返回原文链接和扫描范围，无需登录。正文可用 fudan_school_notice_detail 读取。"""
     return await notices.query(keyword, since, limit, pages)
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_jw_notice_detail(url: Annotated[str, Field(max_length=200)]) -> notices.Article:
-    """读取教务处通知查询返回的指定文章正文和同站附件链接。部分文章需要复旦 UIS。正文是学校页面内容。"""
-    return await notices.detail(url)
 
 
 @server.tool(annotations=READ_ONLY)
@@ -274,29 +255,20 @@ async def fudan_elearning_courses() -> elearning.Result:
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_elearning_assignments(course_id: CanvasCourse) -> elearning.Result:
-    """列出一门 eLearning 课程的作业和北京时间截止时间。"""
-    return await elearning.query(live.ElearningQuery(source="elearning", operation="assignments", course_id=course_id))
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_elearning_announcements(course_id: CanvasCourse, since: ClassroomDay | None = None) -> elearning.Result:
-    """读取一门 eLearning 课程的公告和摘要。可按日期筛选，公告正文为外部内容。"""
+async def fudan_elearning_course_updates(
+    course_id: CanvasCourse,
+    kind: Literal["all", "assignments", "announcements"] = "all",
+    since: ClassroomDay | None = None,
+) -> elearning.Result:
+    """查指定 eLearning 课程的近期动态、全部作业或课程公告。kind 默认 all（近 7 天公告与更新的作业，可用 since 调整），设为 assignments 查全部作业，设为 announcements 查公告。"""
     if since is not None:
         try:
             date.fromisoformat(since)
         except ValueError:
             return elearning.Result(status="invalid_input", message="请提供有效的日期。")
+    operation = "updates" if kind == "all" else kind
     return await elearning.query(live.ElearningQuery(
-        source="elearning", operation="announcements", course_id=course_id, since=since,
-    ))
-
-
-@server.tool(annotations=READ_ONLY)
-async def fudan_elearning_course_updates(course_id: CanvasCourse, since: ClassroomDay | None = None) -> elearning.Result:
-    """查指定 eLearning 课程最近发布的公告和近期更新的作业，默认近 7 天。先查询课程 ID。邮件中的课程通知可另外用收件箱工具查。"""
-    return await elearning.query(live.ElearningQuery(
-        source="elearning", operation="updates", course_id=course_id, since=since,
+        source="elearning", operation=operation, course_id=course_id, since=since,
     ))
 
 
@@ -449,11 +421,11 @@ async def fudan_forum_thread(
 TOOL_MODULES = {
     "academic": (
         fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
-        fudan_jw_notices, fudan_jw_notice_detail, fudan_school_notices, fudan_school_notice_detail,
+        fudan_jw_notices, fudan_school_notices, fudan_school_notice_detail,
         fudan_jw_teaching_week, fudan_jw_semesters,
         fudan_jw_selected_courses, fudan_jw_lessons, fudan_jw_syllabus,
         fudan_jw_grades, fudan_jw_curriculum,
-        fudan_elearning_courses, fudan_elearning_assignments, fudan_elearning_announcements, fudan_elearning_course_updates,
+        fudan_elearning_courses, fudan_elearning_course_updates,
         fudan_elearning_course_files, fudan_elearning_assignment_detail,
     ),
     "campus": (
@@ -464,28 +436,25 @@ TOOL_MODULES = {
     ),
     "forum": (fudan_forum_latest, fudan_forum_search, fudan_forum_thread),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
-    "ecard": (fudan_ecard_transactions, fudan_ecard_summary, fudan_ecard_balance),
+    "ecard": (fudan_ecard,),
 }
 
 
 def configure_tools(args):
-    if args.course_only:
-        allowed = {fudan_weekly_timetable, fudan_course_exams}
-    else:
-        modules = args.module or TOOL_MODULES
-        allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
-        if args.ecard:
-            allowed.update(TOOL_MODULES["ecard"])
-        elif "ecard" not in args.module:
-            allowed.difference_update(TOOL_MODULES["ecard"])
-        if not args.student_mail and ("mail" not in args.module or args.student_mail_send):
-            allowed.difference_update((fudan_student_inbox, fudan_student_mail_read))
-        if args.read_only or not (args.student_mail or args.student_mail_send):
-            allowed.discard(fudan_student_mail_send)
-        if args.read_only:
-            allowed.discard(fudan_library_book_seat)
-            allowed.discard(fudan_venue_book)
-            allowed.discard(fudan_venue_cancel)
+    modules = args.module or TOOL_MODULES
+    allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
+    if args.ecard:
+        allowed.update(TOOL_MODULES["ecard"])
+    elif "ecard" not in args.module:
+        allowed.difference_update(TOOL_MODULES["ecard"])
+    if not args.student_mail and ("mail" not in args.module or args.student_mail_send):
+        allowed.difference_update((fudan_student_inbox, fudan_student_mail_read))
+    if args.read_only or not (args.student_mail or args.student_mail_send):
+        allowed.discard(fudan_student_mail_send)
+    if args.read_only:
+        allowed.discard(fudan_library_book_seat)
+        allowed.discard(fudan_venue_book)
+        allowed.discard(fudan_venue_cancel)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:
@@ -665,14 +634,11 @@ def main():
     os.environ.pop("DEBUG", None)
     os.environ.pop("PWDEBUG", None)
     parser = argparse.ArgumentParser(description="个人复旦课务 MCP")
-    parser.set_defaults(read_only=False, course_only=False, module=[], student_mail=False, student_mail_send=False,
-                        ecard=False)
+    parser.set_defaults(read_only=False, module=[], student_mail=False, student_mail_send=False, ecard=False)
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="启动 stdio MCP")
     serve.add_argument("--read-only", action="store_true", help="只注册查询工具")
-    scope = serve.add_mutually_exclusive_group()
-    scope.add_argument("--course-only", action="store_true", help="只注册课表及考试工具")
-    scope.add_argument("--module", action="append", choices=TOOL_MODULES, default=[],
+    serve.add_argument("--module", action="append", choices=TOOL_MODULES, default=[],
                        help="只注册指定模块，可重复选择")
     serve.add_argument("--student-mail", action="store_true", help="在专用连接启用学生云邮箱工具")
     serve.add_argument("--student-mail-send", action="store_true", help="仅启用学生云邮箱发信工具")

@@ -146,6 +146,20 @@ class EhallCacheTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.apps[0].name, "体测预约")
             chromium.assert_not_called()
 
+    async def test_jwc_article_url_routes_to_notices_detail(self):
+        from unittest.mock import AsyncMock, patch
+        from fdu_mcp import notices
+
+        fake_article = notices.Article(
+            status="ok", message="ok", source_url="https://jwc.fudan.edu.cn/12/34/c9397a123456/page.htm",
+            title="虚构通知", body="正文内容", attachments=[notices.Attachment(title="附件.pdf", url="https://jwc.fudan.edu.cn/a.pdf")],
+        )
+        with patch.object(notices, "detail", AsyncMock(return_value=fake_article)) as mock_detail:
+            res = await school_notices.query_detail("https://jwc.fudan.edu.cn/12/34/c9397a123456/page.htm")
+        self.assertEqual((res.status, res.title, res.text), ("ok", "虚构通知", "正文内容"))
+        self.assertEqual(res.attachments[0].name, "附件.pdf")
+        mock_detail.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

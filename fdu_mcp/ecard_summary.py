@@ -68,6 +68,33 @@ class Result(BaseModel):
     merchants: list[Merchant] | None = None
 
 
+class EcardResult(BaseModel):
+    status: p.Status | Literal["partial"]
+    message: str
+    action: Literal["balance", "transactions", "summary"]
+    source: str
+    fetched_at: datetime | None = None
+    card_no: str | None = None
+    holder_name: str | None = None
+    card_status: str | None = None
+    campuses: str | None = None
+    expire_date: str | None = None
+    balance_cny: Decimal | None = None
+    start_day: date | None = None
+    end_day: date | None = None
+    page: int | None = None
+    pages_read: int | None = None
+    total_pages: int | None = None
+    has_more: bool | None = None
+    next_page: int | None = None
+    page_error: p.Status | None = None
+    items: list[ecard.Transaction] | None = None
+    group_by: Literal["month", "day"] | None = None
+    totals: Totals | None = None
+    periods: list[Period] | None = None
+    merchants: list[Merchant] | None = None
+
+
 def summarize(rows, group_by, top_n):
     totals = Totals()
     periods: dict[str, Period] = {}
@@ -157,3 +184,29 @@ async def read(context, root, request, *, api_only=False):
 
 async def query(request):
     return await ecard.query_using(request, read, Result, default_days=DEFAULT_DAYS)
+
+
+async def query_unified(
+    action: Literal["balance", "transactions", "summary"],
+    *,
+    start_day: str | None = None,
+    end_day: str | None = None,
+    page: int = 1,
+    pages: int = 3,
+    group_by: Literal["month", "day"] = "month",
+    top_merchants: int = 8,
+) -> EcardResult:
+    from . import ecard_balance, live
+
+    if action == "balance":
+        res = await ecard_balance.query(live.EcardBalanceQuery(source="ecard_balance"))
+    elif action == "transactions":
+        res = await ecard.query(live.EcardQuery(
+            source="ecard", start_day=start_day, end_day=end_day, page=page, pages=pages,
+        ))
+    else:
+        res = await query(live.EcardSummaryQuery(
+            source="ecard_summary", start_day=start_day, end_day=end_day,
+            group_by=group_by, top_merchants=top_merchants,
+        ))
+    return EcardResult(action=action, **res.model_dump())

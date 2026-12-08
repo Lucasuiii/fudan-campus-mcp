@@ -31,11 +31,8 @@ TOOLS = {
     "fudan_jw_syllabus": {"lesson_id": "123"},
     "fudan_jw_grades": {},
     "fudan_jw_curriculum": {},
-    "fudan_jw_notice_detail": {"url": "https://example.invalid/"},
     "fudan_school_notice_detail": {"url": "https://example.invalid/"},
     "fudan_elearning_courses": {},
-    "fudan_elearning_assignments": {"course_id": "123"},
-    "fudan_elearning_announcements": {"course_id": "123"},
     "fudan_elearning_course_updates": {"course_id": "123"},
     "fudan_elearning_course_files": {"course_id": "123"},
     "fudan_elearning_assignment_detail": {"course_id": "123", "assignment_id": "456"},
@@ -76,14 +73,12 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
               "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
-            (["--read-only", "--module", "ecard"],
-             {"fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
+            (["--read-only", "--module", "ecard"], {"fudan_ecard"}),
             (["--read-only", "--module", "campus", "--ecard"],
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
               "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
-              "fudan_ecard_transactions", "fudan_ecard_summary", "fudan_ecard_balance"}),
-            (["--course-only", "--student-mail"], {"fudan_weekly_timetable", "fudan_course_exams"}),
+              "fudan_ecard"}),
         )
         with tempfile.TemporaryDirectory() as temp:
             for args, expected in cases:

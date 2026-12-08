@@ -41,3 +41,22 @@ class EcardSummaryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(total, 4)
                 self.assertEqual((len(rows), fetched, next_page, bool(warning)),
                                  (4, 4, None, False) if rejected is None else (2, 2, 3, True))
+
+    async def test_query_unified_dispatches_all_actions(self):
+        from fdu_mcp import ecard_balance
+
+        with patch.object(ecard_balance, "query", AsyncMock(return_value=ecard_balance.Result(
+                status="ok", message="余额", balance_cny=Decimal("12.34")))) as bal_mock, \
+             patch.object(ecard, "query", AsyncMock(return_value=ecard.Result(
+                status="empty", message="无流水"))) as tx_mock, \
+             patch.object(summary, "query", AsyncMock(return_value=summary.Result(
+                status="empty", message="无汇总"))) as sum_mock:
+            bal = await summary.query_unified("balance")
+            tx = await summary.query_unified("transactions", page=2)
+            sm = await summary.query_unified("summary", group_by="day")
+        self.assertEqual((bal.action, bal.balance_cny), ("balance", Decimal("12.34")))
+        self.assertEqual((tx.action, tx.status), ("transactions", "empty"))
+        self.assertEqual((sm.action, sm.status), ("summary", "empty"))
+        bal_mock.assert_awaited_once()
+        tx_mock.assert_awaited_once()
+        sum_mock.assert_awaited_once()
