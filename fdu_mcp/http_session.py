@@ -176,6 +176,11 @@ class Client:
     async def post(self, url: str, **kwargs) -> _Response:
         return await self.fetch(url, method="POST", **kwargs)
 
+    def stream_get(self, url: str, *, headers: dict, timeout: int = 10000):
+        """Stream a response without following redirects or pre-buffering it."""
+        return self._client.stream("GET", url, headers=headers, timeout=_timeout_seconds(timeout),
+                                   follow_redirects=False)
+
     async def storage_state(self) -> dict:
         return {"cookies": [_cookie_dict(c) for c in self._client.cookies.jar], "origins": []}
 

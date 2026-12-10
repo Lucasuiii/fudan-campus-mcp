@@ -39,6 +39,7 @@ TOOLS = {
     "fudan_elearning_course_updates": {"course_id": "123"},
     "fudan_elearning_course_files": {"course_id": "123"},
     "fudan_elearning_assignment_detail": {"course_id": "123", "assignment_id": "456"},
+    "fudan_elearning_read_file": {"course_id": "123", "file_id": "456"},
     "fudan_weekly_timetable": {"week": 1},
     "fudan_course_exams": {},
     "fudan_classroom_availability": {"day": "2042-09-08", "building": "三教", "start_period": 1},
