@@ -14,6 +14,7 @@ from pydantic import Field, StrictBool, StrictInt
 from . import browser as b
 from . import academic, bus, canteen, classrooms, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
 from . import forum, forum_vpn, library, venue
+from . import grab
 from . import http_session, live, overview
 from . import parsers as p
 from .services import query, read_from_browser
@@ -820,6 +821,8 @@ def main():
                     print("已保存到 Mac 钥匙串。")
         else:
             configure_tools(args)
+            if not args.module or "campus" in args.module:
+                grab.register(server, read_only=args.read_only)
             asyncio.run(_serve_stdio())
     except KeyboardInterrupt:
         raise SystemExit(130) from None

@@ -387,9 +387,24 @@ async def cancel(page, appointment_id: str) -> Result:
 # ---------------------------------------------------------------- page interaction
 
 
+class RateLimited(SourceError):
+    def __init__(self):
+        super().__init__("request_failed", "预约系统返回 HTTP 429，已限流。")
+
+
+class BookingUnknown(Exception):
+    """A booking may have been written, even though no definitive reply arrived."""
+
+
+class RequestRejected(SourceError):
+    """An explicit HTTP access rejection, not an ambiguous transport result."""
+
+
 def check_http(status: int) -> None:
-    if status in (400, 403, 412, 429):
-        raise SourceError("request_failed", f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。")
+    if status == 429:
+        raise RateLimited()
+    if status in (400, 403, 412):
+        raise RequestRejected("request_failed", f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。")
     if status == 401:
         raise login_required()
     if not 200 <= status < 300:
@@ -416,6 +431,24 @@ async def page_post(page, path: str, fields: dict[str, str]) -> str:
         raise structure_error()
     check_http(status)
     return text or ""
+
+
+async def booking_response(page, fields: dict[str, str]) -> dict:
+    """Only successful or explicitly rejected writes have a definitive result."""
+    try:
+        text = await page_post(page, LAUNCH_PATH, fields)
+        raw = json.loads(text)
+    except (RateLimited, RequestRejected):
+        raise
+    except SourceError as error:
+        if error.status == "login_required":
+            raise
+        raise BookingUnknown() from error
+    except (BrowserError, OSError, ValueError, TypeError) as error:
+        raise BookingUnknown() from error
+    if not isinstance(raw, dict) or ("e" not in raw and not raw.get("m")):
+        raise BookingUnknown()
+    return raw
 
 
 async def drop_stale_waf(context) -> None:
@@ -457,7 +490,9 @@ async def auth_state(page) -> str:
     if not isinstance(outcome, list) or len(outcome) != 2:
         return "notready"
     status, text = outcome
-    if not isinstance(status, int) or status in (0, 400, 401, 403, 412, 429):
+    if status == 429:
+        raise RateLimited()
+    if not isinstance(status, int) or status in (0, 400, 401, 403, 412):
         return "notready"
     try:
         payload = json.loads(text or "")
@@ -486,7 +521,9 @@ async def ready(page, context, root) -> None:
     await drop_stale_waf(context)
     for attempt in range(2):
         try:
-            await page.goto(HOME, wait_until="domcontentloaded", timeout=25000)
+            response = await page.goto(HOME, wait_until="domcontentloaded", timeout=25000)
+            if response is not None and response.status == 429:
+                raise RateLimited()
             break
         except BrowserError:
             if attempt == 1:
@@ -537,7 +574,7 @@ async def calendar(page, venue_id: str, day: str) -> tuple[list[Court], list[Slo
     return slots_from(envelope(await page_get(page, CALENDAR_PATH + query)), day)
 
 
-async def book(page, venue: Venue, slot: Slot, day: str, phone: str) -> Result:
+async def book(page, venue: Venue, slot: Slot, day: str, phone: str, *, before_submit=None) -> Result:
     court_ids = []
     courts, _ = await calendar(page, venue.id, day)
     wanted = set(slot.free_courts)
@@ -553,13 +590,14 @@ async def book(page, venue: Venue, slot: Slot, day: str, phone: str) -> Result:
     }], ensure_ascii=False)
     contacts = json.dumps([{"name": "手机号", "value": phone, "verify": None, "type": "mobile"}],
                           ensure_ascii=False)
-    text = await page_post(page, LAUNCH_PATH, {
-        "data": payload, "data_colle": contacts, "collective": "0",
-        "captcha": json.dumps({"token": "", "pointJson": ""}),
-    })
+    if before_submit is not None:
+        before_submit()
     try:
-        raw = json.loads(text)
-    except (TypeError, ValueError):
+        raw = await booking_response(page, {
+            "data": payload, "data_colle": contacts, "collective": "0",
+            "captcha": json.dumps({"token": "", "pointJson": ""}),
+        })
+    except BookingUnknown:
         return Result(status="booking_unknown", message="提交返回的不是数据。请先到预约系统核对。",
                       venue=venue, slot=slot)
     if raw.get("e") == "OK":
