@@ -170,12 +170,32 @@ def save_tasks(tasks: list[Task]) -> None:
     temporary.replace(_store())
 
 
+def claim_tasks(task_ids: set[str]) -> list[Task]:
+    """Recheck selection under the same lock as cancel, then persist before execution."""
+    if not task_ids:
+        return []
+    with _store_lock():
+        tasks = load_tasks()
+        claimed = []
+        updated_at = _stamp(now())
+        for index, task in enumerate(tasks):
+            if task.id not in task_ids or task.status != "scheduled":
+                continue
+            tasks[index] = task.model_copy(update={"status": "running", "updated_at": updated_at})
+            claimed.append(tasks[index])
+        if claimed:
+            save_tasks(tasks)
+    return claimed
+
+
 def update_task(task_id: str, **changes) -> Task | None:
     with _store_lock():
         tasks = load_tasks()
         for index, task in enumerate(tasks):
             if task.id != task_id:
                 continue
+            if task.status != "running":
+                return None
             tasks[index] = task.model_copy(update={**changes, "updated_at": _stamp(now())})
             save_tasks(tasks)
             return tasks[index]
@@ -720,17 +740,19 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
 
 
 async def execute(tasks: list[Task], dry: bool = False) -> None:
-    offset = clock_offset()
+    # Both --due and --task are only suggestions until the store grants a claim.
+    claimed = await asyncio.to_thread(claim_tasks, {task.id for task in tasks})
+    if not claimed:
+        return
+    claimed.sort(key=lambda task: task.fire_at)
     try:
+        offset = clock_offset()
         with _profile() as root:
-            await _execute(root, tasks, offset, dry)
+            await _execute(root, claimed, offset, dry)
     except SourceError as error:
-        # uid==0、锁等待超时、登录目录不可用都会走到这里：把还在跑的任务标失败，
-        # 别让它们停在 scheduled 上假装还有机会。
-        alive = {task.id for task in tasks}
-        for task in load_tasks():
-            if task.id in alive and task.status in {"scheduled", "running"}:
-                update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
+        # Only this worker's claims may be failed. Terminal results are immutable.
+        for task in claimed:
+            update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
         raise
 
 
