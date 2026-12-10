@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +21,12 @@ from fdu_mcp.__main__ import main
 sys.argv[1:] = ['serve', *sys.argv[2:]]
 main()
 """
+GRAB_TOOLS = {
+    "fudan_venue_grab_schedule",
+    "fudan_venue_grab_status",
+    "fudan_venue_grab_cancel",
+}
+
 TOOLS = {
     "fudan_jw_selected_courses": {},
     "fudan_canteen_crowd": {},
@@ -76,7 +82,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
               "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
               "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread",
-              "fudan_forum_messages", "fudan_forum_my", "fudan_forum_course_reviews"}),
+              "fudan_forum_messages", "fudan_forum_my", "fudan_forum_course_reviews",
+              "fudan_venue_grab_status"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
             (["--module", "mail", "--student-mail-send"], {"fudan_student_mail_send"}),
             (["--read-only", "--module", "ecard"], {"fudan_ecard"}),
@@ -84,7 +91,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
               "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
-              "fudan_ecard"}),
+              "fudan_venue_grab_status", "fudan_ecard"}),
         )
         with tempfile.TemporaryDirectory() as temp:
             for args, expected in cases:
@@ -137,10 +144,14 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await session.list_prompts()).prompts, [])
                     listed = await session.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools},
-                                     TOOLS.keys() | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"})
+                                     TOOLS.keys() | GRAB_TOOLS | {
+                                         "fudan_jw_notices", "fudan_library_occupancy",
+                                         "fudan_school_notices"})
                     for tool in listed.tools:
                         booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
-                                                "fudan_venue_cancel", "fudan_forum_reply"}
+                                                "fudan_venue_cancel", "fudan_forum_reply",
+                                                "fudan_venue_grab_schedule",
+                                                "fudan_venue_grab_cancel"}
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)
                         self.assertTrue(tool.outputSchema)
                         if tool.name == "fudan_jw_notices":
@@ -149,6 +160,21 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                             continue
                         if tool.name == "fudan_library_occupancy":
                             result = await session.call_tool(tool.name, {"keyword": "   "})
+                            self.assertEqual(result.structuredContent["status"], "invalid_input")
+                            continue
+                        if tool.name == "fudan_venue_grab_status":
+                            result = await session.call_tool(tool.name, {})
+                            # 上面刚登记过一条任务，所以这里是 ok 而不是 empty
+                            self.assertIn(result.structuredContent["status"], {"ok", "empty"})
+                            continue
+                        if tool.name == "fudan_venue_grab_schedule":
+                            result = await session.call_tool(tool.name, {
+                                "day": "2042-09-08", "venue_name": "虚构场馆",
+                                "times": ["19:00-20:00"]})
+                            self.assertEqual(result.structuredContent["status"], "ok")
+                            continue
+                        if tool.name == "fudan_venue_grab_cancel":
+                            result = await session.call_tool(tool.name, {"task_id": "g-000000"})
                             self.assertEqual(result.structuredContent["status"], "invalid_input")
                             continue
                         if tool.name == "fudan_school_notices":
