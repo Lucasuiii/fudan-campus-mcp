@@ -106,10 +106,13 @@ class ElearningQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     source: Literal["elearning"]
-    operation: Literal["courses", "assignments", "announcements", "updates", "files", "assignment_detail"]
+    operation: Literal["courses", "assignments", "announcements", "updates", "files", "assignment_detail", "read_file"]
     course_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
     since: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     assignment_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
+    file_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
+    first_page: StrictInt = Field(default=1, ge=1, le=1000)
+    page_count: StrictInt = Field(default=1, ge=1, le=3)
     keyword: str | None = Field(default=None, min_length=1, max_length=100)
     page: StrictInt = Field(default=1, ge=1, le=1000)
     size: StrictInt = Field(default=20, ge=1, le=50)

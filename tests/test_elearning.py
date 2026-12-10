@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
 from fdu_mcp import credentials, elearning, live
 from fdu_mcp.parsers import SourceError
 
@@ -16,6 +18,97 @@ def reply(payload, *, status=200, headers=None):
 
 
 class ElearningTest(unittest.IsolatedAsyncioTestCase):
+    def file_op(self, **kwargs):
+        return live.ElearningQuery(source="elearning", operation="read_file",
+                                  course_id="7", file_id="14", **kwargs)
+
+    async def test_file_read_uses_scoped_metadata_and_returns_only_page_text(self):
+        m = {"id": 14, "context_type": "Course", "context_id": 7, "size": 100,
+             "display_name": "test.pdf", "content-type": "application/pdf",
+             "url": f"{elearning.ORIGIN}/files/14/download?verifier=private"}
+        async def fake_download(_request, _url, destination):
+            destination.write_bytes(b"%PDF-test")
+        with patch.object(elearning, "fetch_json", AsyncMock(return_value=(m, ""))) as meta, \
+             patch.object(elearning.shutil, "which", return_value="/fake/pdftotext"), \
+             patch.object(elearning, "download_pdf", AsyncMock(side_effect=fake_download)), \
+             patch.object(elearning, "extract_pdf_pages", AsyncMock(return_value=[
+                 elearning.FilePage(page=2, text="Example"),
+             ])):
+            out = await elearning.read(None, self.file_op(first_page=2))
+        self.assertTrue(meta.call_args.args[1].endswith("/api/v1/courses/7/files/14"))
+        self.assertEqual(out.file_pages[0].page, 2)
+        self.assertNotIn("verifier", out.model_dump_json())
+
+    async def test_file_does_not_download_if_locked_or_cross_course(self):
+        for fields in ({"locked_for_user": True}, {"context_id": 99}):
+            with patch.object(elearning, "fetch_json", AsyncMock(return_value=({"id": 14, **fields}, ""))), \
+                 patch.object(elearning, "download_pdf", AsyncMock()) as download:
+                with self.assertRaises(SourceError):
+                    await elearning.read(None, self.file_op())
+                download.assert_not_awaited()
+
+    async def test_pdf_downloader_never_follows_untrusted_redirect(self):
+        async def respond(request):
+            self.assertEqual(request.url.host, elearning.HOST)
+            return httpx.Response(302, headers={"location": "https://untrusted.invalid/file"})
+        transport = httpx.MockTransport(respond)
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": []}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=transport, **{k: v for k, v in kw.items() if k != "scope"})):
+            path = Path(directory) / "out.pdf"
+            with self.assertRaises(SourceError) as error:
+                await elearning.download_pdf(session, f"{elearning.ORIGIN}/files/14/download", path)
+            self.assertEqual(error.exception.status, "structure_changed")
+            self.assertFalse(path.exists())
+
+    async def test_pdf_storage_receives_no_canvas_cookies(self):
+        hosts = []
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"%PDF-example"
+        async def respond(request):
+            hosts.append(request.url.host)
+            if request.url.host == elearning.HOST:
+                self.assertEqual(request.headers["cookie"], "session=fixture")
+                return httpx.Response(302, headers={
+                    "location": f"https://{elearning.PDF_STORAGE_HOST}/object?signature=fixture",
+                })
+            self.assertNotIn("cookie", request.headers)
+            self.assertNotIn("referer", request.headers)
+            return httpx.Response(200, headers={"content-type": "application/pdf"}, stream=Stream())
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": [
+            {"name": "session", "value": "fixture", "domain": elearning.HOST, "secure": True},
+        ]}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond), **{k: v for k, v in kw.items() if k != "scope"})):
+            await elearning.download_pdf(session, f"{elearning.ORIGIN}/files/14/download",
+                                         Path(directory) / "out.pdf")
+        self.assertEqual(hosts, [elearning.HOST, elearning.PDF_STORAGE_HOST])
+
+    async def test_pdf_downloader_enforces_actual_bytes_and_header(self):
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"%PDF-example"
+        async def respond(request):
+            return httpx.Response(200, headers={"content-type": "application/pdf"}, stream=Stream())
+        transport = httpx.MockTransport(respond)
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": []}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=transport, **{k: v for k, v in kw.items() if k != "scope"})):
+            path = Path(directory) / "out.pdf"
+            url = f"{elearning.ORIGIN}/files/14/download"
+            await elearning.download_pdf(session, url, path)
+            self.assertEqual(path.read_bytes(), b"%PDF-example")
+            with patch.object(elearning, "PDF_MAX_BYTES", 5), self.assertRaises(SourceError) as error:
+                await elearning.download_pdf(session, url, path)
+            self.assertEqual(error.exception.status, "unsupported")
+
     async def test_course_files_return_preview_without_signed_queries(self):
         payload = [{"id": 14, "display_name": "示例.pdf", "size": 120, "url": "https://example.invalid/?verifier=fake"},
                    {"id": 15, "display_name": "隐藏.pdf", "hidden_for_user": True}]

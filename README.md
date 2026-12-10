@@ -95,6 +95,7 @@
 | `fudan_elearning_course_updates` | `course_id`, `kind` (`all`/`assignments`/`announcements`), `since`（可选） | 只读 | 查课程近期动态（默认近 7 天公告与更新作业）、全部作业或课程公告 |
 | `fudan_elearning_assignment_detail` | `course_id`, `assignment_id` | 只读 | 作业详细说明、提交方式、开放/关闭时间、可提交状态与附件 |
 | `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
+| `fudan_elearning_read_file` | `course_id`、`file_id`，可选 `first_page`、`page_count` | 读取课内 PDF 的分页文本（最多 3 页、5 MiB，需服务端安装 Poppler 的 `pdftotext`；不支持 OCR） |
 
 ### 3. 校园空间与生活（`campus` 模块 · 12 项）
 

@@ -283,6 +283,20 @@ async def fudan_elearning_course_files(
 
 
 @server.tool(annotations=READ_ONLY)
+async def fudan_elearning_read_file(
+    course_id: CanvasCourse,
+    file_id: CanvasCourse,
+    first_page: Annotated[int, Field(ge=1, le=1000)] = 1,
+    page_count: Annotated[int, Field(ge=1, le=3)] = 1,
+) -> elearning.Result:
+    """按课程 ID 和文件 ID 阅读一份可见 eLearning PDF 的指定页，返回页码、原文链接和提取文本。扫描件不做 OCR；公式请和原页对照。"""
+    return await elearning.query(live.ElearningQuery(
+        source="elearning", operation="read_file", course_id=course_id, file_id=file_id,
+        first_page=first_page, page_count=page_count,
+    ))
+
+
+@server.tool(annotations=READ_ONLY)
 async def fudan_elearning_assignment_detail(course_id: CanvasCourse, assignment_id: CanvasCourse) -> elearning.Result:
     """用作业列表返回的课程 ID 和作业 ID 查说明、提交方式、截止与关闭时间、Canvas 是否允许提交及课程内附件。说明是学校页面内容。"""
     return await elearning.query(live.ElearningQuery(
@@ -509,7 +523,7 @@ TOOL_MODULES = {
         fudan_jw_selected_courses, fudan_jw_lessons, fudan_jw_syllabus,
         fudan_jw_grades, fudan_jw_curriculum,
         fudan_elearning_courses, fudan_elearning_course_updates,
-        fudan_elearning_course_files, fudan_elearning_assignment_detail,
+        fudan_elearning_course_files, fudan_elearning_assignment_detail, fudan_elearning_read_file,
     ),
     "campus": (
         fudan_classroom_availability, fudan_library_seats, fudan_library_book_seat,
