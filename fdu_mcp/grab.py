@@ -24,6 +24,7 @@ import statistics
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -84,7 +85,7 @@ class Task(BaseModel):
     venue_name: str
     times: list[str]
     phone: str = ""
-    status: str = "scheduled"     # scheduled / running / booked / failed / cancelled
+    status: str = "scheduled"     # scheduled / running / booked / failed / cancelled / unknown
     fire_at: str = ""             # 开始抢的绝对时刻（+08:00）
     prewarm_at: str = ""
     created_at: str = ""
@@ -450,7 +451,8 @@ def network_rtt(samples: int = RTT_SAMPLES) -> float:
 RTT_SCRIPT = """async () => {
     const started = performance.now();
     try {
-        await fetch('/favicon.ico', {cache: 'no-store', credentials: 'include'});
+        const response = await fetch('/favicon.ico', {cache: 'no-store', credentials: 'include'});
+        if (response.status === 429) return -429;
     } catch (error) {
         return -1;
     }
@@ -465,6 +467,8 @@ async def browser_rtt(page, samples: int = RTT_SAMPLES) -> float:
             value = await page.evaluate(RTT_SCRIPT)
         except Exception:
             value = -1
+        if value == -429:
+            raise venue.RateLimited()
         if isinstance(value, (int, float)) and value > 0:
             values.append(float(value) / 1000)
     if not values:
@@ -481,6 +485,44 @@ def _target_slot(slots, times: list[str]):
         if slot is not None and slot.bookable:
             return text, slot
     return "", None
+
+
+_batch_limit: ContextVar[asyncio.Event | None] = ContextVar("venue_batch_limit", default=None)
+
+
+def _before_submit() -> None:
+    signal = _batch_limit.get()
+    if signal is not None and signal.is_set():
+        raise venue.RateLimited()
+
+
+def _mark_rate_limited() -> None:
+    signal = _batch_limit.get()
+    if signal is not None:
+        signal.set()
+
+
+async def _resolve_unknown(page, task: Task, target, slot_text: str) -> Task:
+    """One read-only check; absence or ambiguity is never permission to retry."""
+    try:
+        _before_submit()  # No extra read if another task has already seen HTTP 429.
+        async with asyncio.timeout(5):
+            appointments = await venue.list_appointments(page, size=20)
+        start, _, end = slot_text.partition("-")
+        matches = [item for item in appointments
+                   if start and end and item.venue == target.name
+                   and item.status in {"已预约", "已签到"}
+                   and any((p.date, p.starts_at, p.ends_at) == (task.day, start, end)
+                           for p in item.periods)]
+        if len(matches) == 1:
+            return update_task(task.id, status="booked", booking=slot_text,
+                               reason="预约记录有一条符合场馆、日期和时段的有效预约；未重新提交。") or task
+    except venue.RateLimited:
+        _mark_rate_limited()
+    except Exception:
+        LOG.warning("%s 无法核对预约记录", task.id)
+    return update_task(task.id, status="unknown",
+                       reason="无法确认提交结果，请查看预约记录；未重新提交。") or task
 
 
 async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
@@ -502,13 +544,13 @@ async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
     }], ensure_ascii=False)
     contacts = json.dumps([{"name": "手机号", "value": phone, "verify": None, "type": "mobile"}],
                           ensure_ascii=False)
-    text = await venue.page_post(page, venue.LAUNCH_PATH, {
-        "data": payload, "data_colle": contacts, "collective": "0",
-        "captcha": json.dumps({"token": "", "pointJson": ""}),
-    })
+    _before_submit()
     try:
-        raw = json.loads(text)
-    except (TypeError, ValueError):
+        raw = await venue.booking_response(page, {
+            "data": payload, "data_colle": contacts, "collective": "0",
+            "captcha": json.dumps({"token": "", "pointJson": ""}),
+        })
+    except venue.BookingUnknown:
         return "booking_unknown", "提交返回的不是数据，请到预约系统核对", ""
     if raw.get("e") == "OK":
         return "ok", "预约已提交。", ""
@@ -523,6 +565,7 @@ async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
 
 
 async def _attempt(page, target_venue, day: str, times: list[str], phone: str, dry: bool = False):
+    _before_submit()
     _, slots = await venue.calendar(page, target_venue.id, day)
     index = {(slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")): slot
              for slot in slots}
@@ -540,7 +583,7 @@ async def _attempt(page, target_venue, day: str, times: list[str], phone: str, d
             return ("dry_ok",
                     f"{text} 有 {slot.free_count}/{slot.total} 片空位，dry-run 未提交", text)
         await _pace_post()
-        result = await venue.book(page, target_venue, slot, day, phone)
+        result = await venue.book(page, target_venue, slot, day, phone, before_submit=_before_submit)
         return result.status, result.message, text
     return "full", "；".join(seen) or "目标时段都不在可约列表里", ""
 
@@ -601,6 +644,9 @@ async def _calibrate(page, prep: _Prepared, offset: float,
             rtt = time.time() - started
             LOG.info("%s 校准 POST #%d 往返 %.3fs（%s）", prep.task.id, index + 1, rtt,
                      message[:24])
+            if status == "booking_unknown":
+                await _resolve_unknown(page, prep.task, prep.target_venue, prep.slot_text)
+                return None
             if status == "ok":
                 update_task(prep.task.id, status="booked", booking=prep.slot_text,
                             reason=f"校准那一发就已经订到了：{prep.slot_text}。{message}")
@@ -613,6 +659,9 @@ async def _calibrate(page, prep: _Prepared, offset: float,
                 LOG.warning("%s 校准触发限流，放弃校准，改用 fetch 往返", prep.task.id)
                 return None
             samples.append(rtt)
+        except venue.RateLimited:
+            _mark_rate_limited()
+            return None
         except Exception as error:
             LOG.warning("%s 校准失败（忽略）：%s", prep.task.id, error)
             return None
@@ -642,6 +691,9 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
             status, message, hit = await _fast_book(page, target_venue, task.day,
                                                     slot, courts, task.phone)
             post_rtt = time.time() - post_started
+        except venue.RateLimited as error:
+            _mark_rate_limited()
+            return update_task(task.id, status="failed", reason=str(error)) or task
         except Exception as error:
             post_rtt = 0.0
             status, message, hit = "request_failed", f"{type(error).__name__}: {error}", slot_text
@@ -649,6 +701,8 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
         LOG.info("%s 首发 %+0.3fs 预计落地%+0.3fs post_rtt=%.3fs %-12s %s", task.id,
                  sent - fire_ts, landed, post_rtt, status, message)
         update_task(task.id, reason=f"首发 {sent - fire_ts:+.3f}s 落地≈{landed:+.3f}s：{status} {message}"[:200])
+        if status == "booking_unknown":
+            return await _resolve_unknown(page, task, target_venue, slot_text)
         if status == "ok":
             return update_task(task.id, status="booked", booking=hit or slot_text,
                                reason=f"预约成功：{hit or slot_text}。{message}") or task
@@ -685,6 +739,9 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
         try:
             status, message, hit = await _attempt(page, target_venue, task.day,
                                                   task.times, task.phone, dry)
+        except venue.RateLimited as error:
+            _mark_rate_limited()
+            return update_task(task.id, status="failed", reason=str(error)) or task
         except SourceError as error:
             status, message, hit = getattr(error, "status", "request_failed"), str(error), ""
         except Exception as error:              # 浏览器偶发错误不该中断整场
@@ -694,6 +751,8 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
                  status, message)
         update_task(task.id, reason=f"第 {number} 次：{status} {message}"[:200])
 
+        if status == "booking_unknown":
+            return await _resolve_unknown(page, task, target_venue, hit)
         if status == "ok":
             return update_task(task.id, status="booked", booking=hit,
                                reason=f"预约成功：{hit}。{message}") or task
@@ -726,7 +785,7 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
                 return update_task(task.id, status="failed",
                                    reason=f"放号时刻已过：{message}") or task
 
-        if status in ("request_failed", "booking_unknown"):
+        if status == "request_failed":
             same_error = same_error + 1 if (status, message) == last_error else 1
             last_error = (status, message)
             if same_error >= STOP_AFTER_SAME_ERROR:
@@ -745,6 +804,7 @@ async def execute(tasks: list[Task], dry: bool = False) -> None:
     if not claimed:
         return
     claimed.sort(key=lambda task: task.fire_at)
+    token = _batch_limit.set(asyncio.Event())
     try:
         offset = clock_offset()
         with _profile() as root:
@@ -754,6 +814,8 @@ async def execute(tasks: list[Task], dry: bool = False) -> None:
         for task in claimed:
             update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
         raise
+    finally:
+        _batch_limit.reset(token)
 
 
 async def _execute(root, tasks: list[Task], offset: float, dry: bool = False) -> None:
@@ -779,6 +841,8 @@ async def _execute(root, tasks: list[Task], offset: float, dry: bool = False) ->
         for task in tasks:
             try:
                 prep = await _prepare(page, task, venues)
+            except venue.RateLimited:
+                raise
             except Exception as error:
                 LOG.exception("任务 %s 预取失败", task.id)
                 update_task(task.id, status="failed", reason=f"预取失败：{error}")
@@ -798,12 +862,13 @@ async def _execute(root, tasks: list[Task], offset: float, dry: bool = False) ->
                 lead_rtt = measured
                 LOG.info("按校准往返 %.3fs 定提前量", lead_rtt)
 
+        _before_submit()  # Abort the remaining batch if calibration hit HTTP 429.
         lead = min(_lead_seconds(lead_rtt), MAX_LEAD_MS / 1000)
         LOG.info("首发提前量 %.3fs，%d 个任务同时连发", lead, len(preps))
 
         # 校准那两发有可能已经把某条任务订上了，剔除已是终态的
         finished = {item.id for item in load_tasks()
-                    if item.status in {"booked", "failed", "dry_ok", "cancelled"}}
+                    if item.status in {"booked", "failed", "dry_ok", "cancelled", "unknown"}}
         preps = [prep for prep in preps if prep.task.id not in finished]
         if not preps:
             return
