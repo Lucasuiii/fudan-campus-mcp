@@ -96,6 +96,22 @@ def trusted(url, path=None):
             and (path is None or parsed.path == path))
 
 
+def _is_permission_denied_401(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    status = str(data.get("status") or "").strip().lower()
+    if status in {"unauthorized", "未授权"}:
+        return True
+    errors = data.get("errors")
+    if isinstance(errors, list):
+        for err in errors:
+            if isinstance(err, dict):
+                message = str(err.get("message") or "").strip().lower()
+                if "用户无权执行该操作" in message or "not authorized" in message:
+                    return True
+    return False
+
+
 async def fetch_json(request, url):
     response = await request.get(url, headers={"Accept": "application/json"},
                                  max_redirects=0, timeout=10000)
@@ -109,7 +125,7 @@ async def fetch_json(request, url):
         if status == 401:
             with suppress(ValueError):
                 data = await response.json()
-                if isinstance(data, dict) and data.get("status") == "unauthorized":
+                if _is_permission_denied_401(data):
                     raise SourceError("unsupported", "该课程未向当前账号开放此内容。")
             raise login_required()
         if status in {403, 404}:
@@ -246,6 +262,63 @@ def file_item(row, course):
                 content_type=content_type if isinstance(content_type, str) else None)
 
 
+async def course_module_files(request, operation, keyword: str | None) -> Result:
+    course_id = operation.course_id
+    modules = await rows(request, f"/api/v1/courses/{course_id}/modules", [("include[]", "items")])
+    collected: list[Item] = []
+    seen: set[str] = set()
+    needle = keyword.casefold() if keyword else None
+
+    for module in modules:
+        module_name = module.get("name")
+        module_label = module_name.strip() if isinstance(module_name, str) and module_name.strip() else None
+        raw_items = module.get("items")
+        if not isinstance(raw_items, list):
+            raw_items = []
+        items_count = module.get("items_count")
+        items_url = module.get("items_url")
+        if (isinstance(items_count, int) and items_count > len(raw_items)
+                and isinstance(items_url, str) and trusted(items_url)):
+            items_path = urlsplit(items_url).path
+            if items_path.startswith(f"/api/v1/courses/{course_id}/modules/"):
+                with suppress(SourceError):
+                    raw_items = await rows(request, items_path, [])
+
+        for row in raw_items:
+            if not isinstance(row, dict) or row.get("type") != "File" or row.get("published") is False:
+                continue
+            file_id = str(row.get("content_id", ""))
+            title = row.get("title")
+            if not IDENTIFIER.fullmatch(file_id) or not isinstance(title, str) or not title.strip() or file_id in seen:
+                continue
+            cleaned_title = title.strip()
+            if needle and needle not in cleaned_title.casefold() and (
+                not module_label or needle not in module_label.casefold()
+            ):
+                continue
+            seen.add(file_id)
+            collected.append(Item(
+                id=file_id,
+                course_id=course_id,
+                title=cleaned_title,
+                url=f"{ORIGIN}/courses/{course_id}/files/{file_id}",
+                excerpt=module_label,
+                kind="file",
+            ))
+
+    start = (operation.page - 1) * operation.size
+    page_items = collected[start:start + operation.size]
+    has_more = start + operation.size < len(collected)
+    return Result(
+        status="ok" if page_items else "empty",
+        message="该课程未直接开放文件目录，已从课程单元（Modules）读取课件列表。" if page_items else "此页没有可见的匹配课件。",
+        items=page_items,
+        page=operation.page,
+        has_more_pages=has_more,
+        fetched_at=datetime.now(TZ),
+    )
+
+
 async def course_files(request, operation):
     keyword = operation.keyword.strip() if operation.keyword else None
     if operation.keyword and not keyword:
@@ -255,7 +328,12 @@ async def course_files(request, operation):
     if keyword:
         params["search_term"] = keyword
     url = f"{ORIGIN}{path}?{urlencode(params)}"
-    payload, links = await fetch_json(request, url)
+    try:
+        payload, links = await fetch_json(request, url)
+    except SourceError as error:
+        if error.status == "unsupported":
+            return await course_module_files(request, operation, keyword)
+        raise
     if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
         raise changed("eLearning 未返回预期的课件列表。")
     items = [file_item(row, operation.course_id) for row in payload if row.get("hidden_for_user") is not True]
