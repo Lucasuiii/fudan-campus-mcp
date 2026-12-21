@@ -61,7 +61,7 @@
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`academic`** | 17 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/动态/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
-| **`campus`** | 12 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 3 写入（预约与取消均需二次确认） |
+| **`campus`** | 12 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、eHall 应用入口检索 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 3 写入（预约与取消均需明确授权） |
 | **`ecard`** | 1 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
 | **`forum`** | 7 | 旦挞茶楼最新帖/搜正文/搜标签/读洞、个人未读回复消息、收藏/关注/本人发帖与回复、旦挞课评检索与评价读取、指定洞号回复 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 6 只读 + 1 写入（回帖需二次确认） |
 | **`mail`** | 3 | 学生云邮箱按日期/关键词检索、按 UID 读正文、发送纯文本邮件 | 需配置 `@m.fudan.edu.cn` 客户端专用密码 | 2 只读 + 1 写入（发信需二次确认） |
@@ -104,7 +104,7 @@
 | `fudan_classroom_availability` | `day`, `building`, `room`, `start_period`/`end_period` 或 `start_time`/`end_time` | 只读 | 复旦内网「在线课表」，列出无排课、已排课及状态未知教室 |
 | `fudan_library_occupancy` | `keyword`（可选） | 只读 | 复旦各图书馆当前实时在馆人数、剩余可进人数与开放时间（**无需登录**） |
 | `fudan_library_seats` | `day`, `area_id`, `library_name`, `start_time`, `end_time`, `limit` | 只读 | 图书馆空间预约系统，支持分步查馆区、时段与空座 |
-| `fudan_library_book_seat` | `day`, `area_id`, `start_time`, `end_time`, `seat`, `confirm` | **写入** | 提交图书馆普通座位预约；必须传 `confirm=true` 才真实提交 |
+| `fudan_library_book_seat` | `day`, `area_id`, `start_time`, `end_time`, `seat` 或 `any_seat=true`, `confirm` | **写入** | 明确授权后预约指定座号或指定区域与时段内任意一个实时空座；必须传 `confirm=true` 才真实提交 |
 | `fudan_canteen_crowd` | `campus`（`邯郸`/`枫林`/`江湾`/`张江`） | 只读 | 复旦「食堂情况」实时就餐人数、容量与占用比例 |
 | `fudan_dorm_electricity` | `records_limit`（默认 10）, `recharge_limit`（默认 10） | 只读 | 复旦宿舍当前剩余电量（度）、已用与总电量，及近期每日用电与电费充值历史 |
 | `fudan_bus_schedule` | `from_campus`, `to_campus`, `holiday`, `after_time` | 只读 | 复旦校区间校车时刻表（`zlapp.fudan.edu.cn`，默认按今天是否周末自动选择） |
@@ -586,7 +586,7 @@ fudan_venue_cancel(appointment_id="981155", confirm=true)                → 取
 
 - **独立会话沙箱**：浏览器数据存放在专用状态目录（macOS：`~/Library/Application Support/fudan-course-mcp`；Linux：`~/.local/state/fudan-course-mcp`），权限强制 `0700`，已禁用自动填充、密码管理器与云同步，macOS 通过 `./deploy/login-mac` 自动排除 Time Machine 备份。
 - **最小权限原则**：[deploy/stdio](deploy/stdio) 默认启用 `--read-only`，且支持通过 `--module` 隔离不使用的能力。
-- **高危操作强制二次确认**：图书馆预约（`fudan_library_book_seat`）、体育场馆预约与取消（`fudan_venue_book` / `fudan_venue_cancel`）、旦挞茶楼回复（`fudan_forum_reply`）与发送邮件（`fudan_student_mail_send`）在工具层校验 `confirm=true`，Agent 必须先向用户展示完整信息并获得明确授权。
+- **写入操作须明确授权**：图书馆预约（`fudan_library_book_seat`）、体育场馆预约与取消（`fudan_venue_book` / `fudan_venue_cancel`）、旦挞茶楼回复（`fudan_forum_reply`）与发送邮件（`fudan_student_mail_send`）均在工具层校验 `confirm=true`。图书馆支持两种互斥的授权：馆、区域、日期、起止时刻及指定座号（`seat`），或馆、区域、日期、起止时刻内任意一个空座（`any_seat=true`，省略 `seat`）；后者无需用户另选座号，服务端只从当前可选列表挑一个并提交一次。无位不提交，结果未知先核对学校预约记录。其余写入仍须先向用户展示完整信息并获得明确授权。
 - **一键清除本地会话**：
 
   ```sh

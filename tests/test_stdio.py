@@ -115,6 +115,41 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("fudan_library_book_seat", tools)
                 self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools.values()))
 
+    async def test_library_any_seat_tool_contract(self):
+        # Use the real stdio entry point, but fake school I/O for a valid booking.
+        start = START.replace("from fdu_mcp.__main__ import main", """
+from fdu_mcp import library
+original_query = library.query
+async def query(request):
+    if request.confirm and request.any_seat and request.seat is None:
+        assert (request.area_id, request.day, request.start_time, request.end_time) == (
+            "101", "2042-09-08", "09:00", "12:00")
+        return library.Result(status="ok", message="fixture", booked_seat="002")
+    return await original_query(request)
+library.query = query
+from fdu_mcp.__main__ import main
+""")
+        with tempfile.TemporaryDirectory() as temp:
+            params = StdioServerParameters(command=sys.executable, args=["-c", start, temp, "--module", "campus"])
+            async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                tool = next(t for t in listed.tools if t.name == "fudan_library_book_seat")
+                self.assertFalse(tool.annotations.readOnlyHint)
+                self.assertIn("any_seat", tool.inputSchema["properties"])
+                self.assertIn("任意一个空座", tool.description)
+                base = {"day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00"}
+                for args in ({**base, "any_seat": True},
+                             {**base, "any_seat": True, "seat": "001", "confirm": True},
+                             {**base, "confirm": True}):
+                    result = await session.call_tool(tool.name, args)
+                    self.assertFalse(result.isError)
+                    self.assertEqual(result.structuredContent["status"], "invalid_input")
+                result = await session.call_tool(tool.name, {**base, "any_seat": True, "confirm": True})
+                self.assertFalse(result.isError)
+                self.assertEqual((result.structuredContent["status"], result.structuredContent["booked_seat"]),
+                                 ("ok", "002"))
+
     async def test_private_browser_reuse(self):
         async def read(request):
             self.assertEqual((request.source, request.week), ("courses", 13))

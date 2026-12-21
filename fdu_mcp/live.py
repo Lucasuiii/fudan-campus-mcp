@@ -82,6 +82,7 @@ class LibraryQuery(BaseModel):
     start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     seat: str | None = Field(default=None, min_length=1, max_length=100)
+    any_seat: bool = False
     confirm: bool = False
     limit: StrictInt = Field(default=30, ge=1, le=100)
 
