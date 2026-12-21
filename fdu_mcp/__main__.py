@@ -322,12 +322,14 @@ async def fudan_library_seats(
                           "idempotentHint": False, "openWorldHint": True})
 async def fudan_library_book_seat(
     day: ClassroomDay, area_id: LibraryArea, start_time: ClassroomClock, end_time: ClassroomClock,
-    seat: ForumKeyword, confirm: StrictBool,
+    seat: ForumKeyword | None = None, confirm: StrictBool = False, any_seat: StrictBool = False,
 ) -> library.Result:
-    """提交一条真实的图书馆普通座位预约。先显示馆、区域、日期、北京时间时段和座号，收到用户对这组信息的明确确认后才传 confirm=true。结果未知时先核对学校预约记录。"""
+    """提交一条真实的普通座位预约。先核对学校提供的完整可约时段，再取得用户对馆、区域、日期、北京时间时段及座号的明确授权，才传 confirm=true。用户授权该区域和时段内任意一个空座时，传 any_seat=true 并省略 seat，由服务端实时选择一个。两种模式互斥，只提交一次。结果未知时先核对学校预约记录。"""
+    if (seat is not None) == any_seat:
+        return library.Result(status="invalid_input", message="请指定 seat，或明确选择 any_seat=true（二选一）。")
     return await library.query(live.LibraryQuery(
         source="library", day=day, area_id=area_id, start_time=start_time,
-        end_time=end_time, seat=seat, confirm=confirm,
+        end_time=end_time, seat=seat, any_seat=any_seat, confirm=confirm,
     ))
 
 
