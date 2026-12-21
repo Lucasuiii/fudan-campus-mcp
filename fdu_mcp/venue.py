@@ -1,12 +1,14 @@
 """体育场馆查询与预约（booking.fudan.edu.cn，专题 48）。
 
-站点前面是瑞数 WAF：直接发的请求一律 412，POST 还要求一个由页面质询 JS 现场生成的
-动态后缀，纯 HTTP 客户端构造不出来。所以本模块不自己拼请求：
+站点前面是瑞数 WAF：直接发的请求一律 412。本模块支持两种通道：
 
-* 读写都在已登录持久化浏览器的预约页里发起，GET 用页面内 ``fetch``，POST 用页面内
-  ``XMLHttpRequest`` + ``FormData``，动态后缀由页面自己补上；
-* 浏览器带 ``--disable-blink-features=AutomationControlled`` 且 UA 不含
-  ``HeadlessChrome``——WAF 会识别自动化浏览器并下发无效 cookie（表现为 API 回 400）。
+* **轻量 HTTP 通道（``ruishu.RuiShuSession`` / ``HttpPage``）**：用 Node.js ``vm``
+  配合极简补环境（``ruishu_env.js``，移植自 DanXi-swift PR #647）同步求解 412 ``$_ts``
+  质询 Cookie，随后直连 ``httpx`` 发起读写。实测 POST（``launch`` / ``appointment-cancel``）
+  不需要动态 URL 后缀，但必须携带匹配的 ``Origin`` 和 ``Referer``（否则回空 400）；
+* **持久化浏览器通道（默认 CLI/MCP 回退）**：读写都在已登录持久化浏览器的预约页里发起，
+  GET 用页面内 ``fetch``，POST 用页面内 ``XMLHttpRequest`` + ``FormData``；浏览器带
+  ``--disable-blink-features=AutomationControlled`` 且 UA 不含 ``HeadlessChrome``。
 
 接口来自 ehall / fdu-cli 两个参考实现：
   场馆   GET  /reservation/api/topic/resource-list?id=48&pageSize=200
@@ -15,15 +17,20 @@
   登录态 GET  /reservation/site/appointment/appointment-list?p=1&pageSize=1&type=0
 """
 import json
+import logging
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal, TypeVar
 from urllib.parse import quote
 
+import httpx
 from playwright.async_api import Error as BrowserError
 from pydantic import BaseModel
 
-from . import browser, credentials, live
+from . import browser, credentials, live, ruishu
 from .parsers import SourceError, Status, TZ
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 ORIGIN = "https://booking.fudan.edu.cn"
 TOPIC = 48
@@ -399,12 +406,20 @@ class BookingUnknown(Exception):
 class RequestRejected(SourceError):
     """An explicit HTTP access rejection, not an ambiguous transport result."""
 
+    def __init__(self, status: Status, message: str, *, status_code: int | None = None):
+        super().__init__(status, message)
+        self.status_code = status_code
+
 
 def check_http(status: int) -> None:
     if status == 429:
         raise RateLimited()
     if status in (400, 403, 412):
-        raise RequestRejected("request_failed", f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。")
+        raise RequestRejected(
+            "request_failed",
+            f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。",
+            status_code=status,
+        )
     if status == 401:
         raise login_required()
     if not 200 <= status < 300:
@@ -433,12 +448,77 @@ async def page_post(page, path: str, fields: dict[str, str]) -> str:
     return text or ""
 
 
+class HttpPage:
+    """Adapt a ``ruishu.RuiShuSession`` to the ``page.evaluate`` contract used above."""
+
+    def __init__(self, session: ruishu.RuiShuSession):
+        self.session = session
+
+    async def evaluate(self, script: str, argument: Any) -> list[Any]:
+        if isinstance(argument, str):
+            status, text = await self.session.get(argument)
+            return [status, text]
+        if isinstance(argument, list) and len(argument) == 3:
+            path, fields, timeout_ms = argument
+            timeout_s = max(1.0, float(timeout_ms) / 1000.0)
+            status, text = await self.session.post(path, fields, timeout=timeout_s)
+            return [status, text]
+        raise structure_error()
+
+
+def open_http_session(*, client=None, scope: str | None = "venue") -> ruishu.RuiShuSession:
+    """Open a direct RuiShu-aware HTTP session configured for booking.fudan.edu.cn."""
+    return ruishu.RuiShuSession(
+        ORIGIN,
+        referer=HOME,
+        bootstrap_path=ruishu.BOOTSTRAP_PATH,
+        client=client,
+        scope=scope,
+    )
+
+
+def can_fallback_to_browser(error: BaseException, *, is_write: bool) -> bool:
+    """Return True when it is safe to retry a failed HTTP venue call in Chromium."""
+    if isinstance(error, (RateLimited, BookingUnknown)):
+        return False
+    if isinstance(error, ruishu.PreSendError):
+        return True
+    if isinstance(error, RequestRejected):
+        if is_write:
+            # Only HTTP 412 confirms the WAF blocked the write before business logic.
+            return error.status_code == 412
+        return True
+    if is_write:
+        return False
+    if isinstance(error, SourceError):
+        return error.status in {"request_failed", "structure_changed", "login_required"}
+    return isinstance(error, (httpx.HTTPError, OSError, TimeoutError, ValueError))
+
+
+async def run_with_fallback(
+    *,
+    is_write: bool,
+    http_call: Callable[[], Awaitable[_T]],
+    browser_call: Callable[[], Awaitable[_T]],
+) -> _T:
+    """Run ``http_call`` first and fall back to ``browser_call`` when safe."""
+    if not ruishu.is_available():
+        return await browser_call()
+    try:
+        return await http_call()
+    except Exception as error:
+        if not can_fallback_to_browser(error, is_write=is_write):
+            raise
+        logger.info("HTTP venue path failed (%s); falling back to browser.", type(error).__name__)
+        return await browser_call()
+
+
 async def booking_response(page, fields: dict[str, str]) -> dict:
     """Only successful or explicitly rejected writes have a definitive result."""
     try:
         text = await page_post(page, LAUNCH_PATH, fields)
         raw = json.loads(text)
-    except (RateLimited, RequestRejected):
+    except (RateLimited, RequestRejected, ruishu.PreSendError):
         raise
     except SourceError as error:
         if error.status == "login_required":
