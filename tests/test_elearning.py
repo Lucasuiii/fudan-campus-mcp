@@ -234,11 +234,68 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_permission_is_distinct_from_login(self):
         request = AsyncMock()
-        for state, expected in (("unauthorized", "unsupported"), ("unauthenticated", "login_required")):
-            request.get.return_value = reply({"status": state}, status=401)
+        cases = (
+            ({"status": "unauthorized"}, "unsupported"),
+            ({"status": "未授权", "errors": [{"message": "用户无权执行该操作"}]}, "unsupported"),
+            ({"status": "unauthenticated", "errors": [{"message": "not authorized"}]}, "login_required"),
+        )
+        for payload, expected in cases:
+            request.get.return_value = reply(payload, status=401)
             with self.assertRaises(SourceError) as error:
                 await elearning.fetch_json(request, elearning.ORIGIN + "/api/v1/users/self")
             self.assertEqual(error.exception.status, expected)
+
+    async def test_course_files_falls_back_to_modules_when_files_tab_disabled(self):
+        modules = [
+            {
+                "id": 100,
+                "name": "Unit 2",
+                "items_count": 3,
+                "items": [
+                    {"id": 1, "type": "File", "content_id": 173, "title": "Unit 2.pdf"},
+                    {"id": 2, "type": "Page", "content_id": 999, "title": "Intro"},
+                    {"id": 4, "type": "File", "content_id": 173, "title": "Unit 2 duplicate.pdf"},
+                ],
+            },
+            {
+                "id": 101,
+                "name": "After-class Practice",
+                "items_count": 1,
+                "items": [
+                    {"id": 3, "type": "File", "content_id": 174, "title": "Practice 3.mp3"},
+                ],
+            },
+        ]
+        with patch.object(elearning, "fetch_json", AsyncMock(side_effect=SourceError("unsupported", "未开放"))), \
+                patch.object(elearning, "rows", AsyncMock(return_value=modules)):
+            result = await elearning.read(None, live.ElearningQuery(
+                source="elearning", operation="files", course_id="7", page=1, size=1,
+            ))
+            filtered = await elearning.read(None, live.ElearningQuery(
+                source="elearning", operation="files", course_id="7", keyword="practice",
+            ))
+        self.assertEqual(result.status, "ok")
+        self.assertTrue(result.has_more_pages)
+        self.assertEqual([(i.id, i.title, i.excerpt) for i in result.items], [("173", "Unit 2.pdf", "Unit 2")])
+        self.assertEqual(result.items[0].url, elearning.ORIGIN + "/courses/7/files/173")
+        self.assertEqual([i.id for i in filtered.items], ["174"])
+        self.assertFalse(filtered.has_more_pages)
+
+    async def test_incomplete_module_fetches_its_own_items_and_propagates_failure(self):
+        operation = live.ElearningQuery(source="elearning", operation="files", course_id="7")
+        modules = [{"id": 9, "name": "Unit", "items_count": 2, "items": [],
+                    "items_url": "https://untrusted.invalid/"}]
+        files = [{"type": "File", "content_id": 12, "title": "Notes.pdf"},
+                 {"type": "File", "content_id": 13, "title": "Hidden.pdf", "hidden_for_user": True}]
+        with patch.object(elearning, "rows", AsyncMock(side_effect=[modules, files])) as rows:
+            result = await elearning.course_module_files(None, operation, None)
+        self.assertEqual([item.id for item in result.items], ["12"])
+        rows.assert_awaited_with(None, "/api/v1/courses/7/modules/9/items", [])
+        error = SourceError("request_failed", "fixture")
+        with patch.object(elearning, "rows", AsyncMock(side_effect=[modules, error])):
+            with self.assertRaises(SourceError) as caught:
+                await elearning.course_module_files(None, operation, None)
+        self.assertEqual(caught.exception.status, "request_failed")
 
     def test_announcement_excerpt_is_plain_text(self):
         item = elearning.parse_item({"id": 3, "context_code": "course_7",
