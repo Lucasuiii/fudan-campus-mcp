@@ -433,7 +433,7 @@ async def query(request: live.LibraryQuery) -> Result:
             return Result(status="invalid_input", message="请提供区域 ID 及有效的起止时刻，或省略时间以查询时段。")
         if invalid := booking_validation(request):
             return invalid
-        active = await live.relay(browser.state_dir(), request, Result)
+        active = await live.relay(browser.state_dir(), request, Result, require_reply=is_booking(request))
         if active is not None:
             return active
         with browser.profile_lock() as root:

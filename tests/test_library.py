@@ -2,9 +2,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from unittest.mock import AsyncMock, patch
 
 from fdu_mcp import library, live
 from fdu_mcp.parsers import SourceError
@@ -145,6 +145,20 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SourceError) as caught:
                 await library.list_areas(client, "expired-fixture", DAY)
         self.assertEqual(caught.exception.status, "login_required")
+
+    async def test_booking_relay_eof_does_not_retry(self):
+        request = live.LibraryQuery(source="library", day=DAY, area_id="101", start_time="09:00",
+                                    end_time="12:00", any_seat=True, confirm=True)
+        reader = AsyncMock()
+        reader.readline.return_value = b""
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        with patch.object(live.sys, "platform", "linux"), \
+             patch.object(live.asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer))), \
+             patch.object(library.browser, "profile_lock") as lock:
+            result = await library.query(request)
+        self.assertEqual(result.status, "booking_unknown")
+        writer.write.assert_called_once()
+        lock.assert_not_called()
 
     def test_private_token_file(self):
         with tempfile.TemporaryDirectory() as directory:

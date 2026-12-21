@@ -300,7 +300,7 @@ async def serve(root: Path, read):
         socket_path.unlink(missing_ok=True)
 
 
-async def relay(root: Path, request: Request, result_model=p.Result):
+async def relay(root: Path, request: Request, result_model=p.Result, *, require_reply=False):
     if sys.platform == "win32":
         meta_path = root / TCP_META_NAME
         try:
@@ -319,6 +319,8 @@ async def relay(root: Path, request: Request, result_model=p.Result):
             writer.write(token.encode("ascii") + b"\n" + request.model_dump_json().encode() + b"\n")
             await writer.drain()
             line = await asyncio.wait_for(reader.readline(), timeout=82)
+            if not line and require_reply:
+                raise OSError("Browser relay closed without confirming the request.")
             if not line:
                 return None
             return result_model.model_validate_json(line)
@@ -337,6 +339,8 @@ async def relay(root: Path, request: Request, result_model=p.Result):
         writer.write(request.model_dump_json().encode() + b"\n")
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=82)
+        if not line and require_reply:
+            raise OSError("Browser relay closed without confirming the request.")
         if not line:
             return None
         return result_model.model_validate_json(line)
