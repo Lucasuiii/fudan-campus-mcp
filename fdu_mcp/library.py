@@ -307,8 +307,25 @@ async def submit(page, request, slot: Slot) -> Result:
     return Result(status="booking_unknown", message="未能确认提交结果。请先在学校系统查看当前预约，避免重复提交。")
 
 
+def is_booking(request: live.LibraryQuery) -> bool:
+    return request.seat is not None or request.any_seat
+
+
+def booking_validation(request: live.LibraryQuery) -> Result | None:
+    if request.any_seat and request.seat is not None:
+        return Result(status="invalid_input", message="指定座号与任意空座模式不能同时使用。")
+    if is_booking(request) and (
+        not request.confirm or request.area_id is None or request.start_time is None
+        or request.end_time is None or request.start_time >= request.end_time
+    ):
+        return Result(status="invalid_input", message="请先明确授权区域、日期、起止时刻及指定座号或任意一个空座，再提交预约。")
+    return None
+
+
 async def lookup(client, token, request, *, page=None, root=None) -> Result:
-    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and request.seat is None else None
+    if invalid := booking_validation(request):
+        return invalid
+    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and not is_booking(request) else None
     cached = _area_cache.get(key) if key is not None else None
     area = cached[1].get(request.area_id) if cached and cached[0] > monotonic() else None
     all_areas = []
@@ -349,10 +366,16 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
         "startTime": row["start"], "endTime": row["end"],
     }))
     details = {"area": area, "slot": slot, "fetched_at": datetime.now(TZ)}
-    if request.seat is None:
+    if not is_booking(request):
         return Result(status="ok" if seats else "empty", message="学校当前标为可选的座位。",
                       available_count=len(seats), available_seats=seats[:request.limit], **details)
-    if request.seat not in seats:
+    if request.any_seat:
+        if not seats:
+            return Result(status="empty", message="该区域和时段当前没有可预约座位。", available_count=0,
+                          available_seats=[], **details)
+        # Resolve only within the exact authorized area and slot; never submit more than once.
+        request = request.model_copy(update={"seat": seats[0], "any_seat": False})
+    elif request.seat not in seats:
         return Result(status="unavailable", message="该座位已不在学校可选列表中。", **details)
     result = await submit(page, request, slot)
     return result.model_copy(update=details)
@@ -373,6 +396,8 @@ async def save_from_page(page, root: Path):
 
 
 async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
+    if invalid := booking_validation(request):
+        return invalid
     page = await context.new_page()
     try:
         await ready(page, root)
@@ -388,6 +413,8 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
     except SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, httpx.HTTPError, OSError, TimeoutError):
+        if is_booking(request):
+            return Result(status="booking_unknown", message="无法确认处理结果。请先检查学校预约记录。")
         return Result(status="request_failed", message="图书馆预约系统连接失败或超时。")
     finally:
         with suppress(browser.BrowserError):
@@ -404,15 +431,13 @@ async def query(request: live.LibraryQuery) -> Result:
             request.start_time is not None and (request.area_id is None or request.start_time >= request.end_time)
         ):
             return Result(status="invalid_input", message="请提供区域 ID 及有效的起止时刻，或省略时间以查询时段。")
-        if request.seat is not None and (
-            not request.confirm or request.area_id is None or request.start_time is None
-        ):
-            return Result(status="invalid_input", message="请先确认区域、日期、起止时刻和具体座号，再提交预约。")
-        active = await live.relay(browser.state_dir(), request, Result)
+        if invalid := booking_validation(request):
+            return invalid
+        active = await live.relay(browser.state_dir(), request, Result, require_reply=is_booking(request))
         if active is not None:
             return active
         with browser.profile_lock() as root:
-            if request.seat is None and (token := load_token(root)):
+            if not is_booking(request) and (token := load_token(root)):
                 async with http_session.direct_client(scope=("library", root), timeout=10) as client:
                     try:
                         return await lookup(client, token, request, root=root)
@@ -425,6 +450,6 @@ async def query(request: live.LibraryQuery) -> Result:
     except SourceError as error:
         return Result(status=error.status, message=str(error))
     except (browser.BrowserError, httpx.HTTPError, OSError, TimeoutError, ValueError):
-        if request.seat is not None:
+        if is_booking(request):
             return Result(status="booking_unknown", message="无法确认处理结果。请先检查学校预约记录。")
         return Result(status="request_failed", message="图书馆预约系统连接失败或超时。")
