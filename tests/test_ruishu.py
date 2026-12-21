@@ -162,5 +162,91 @@ class RuiShuSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.cookies.get("test_waf", domain="booking.fudan.edu.cn"), "ok123")
 
 
+class FallbackTest(unittest.IsolatedAsyncioTestCase):
+    async def test_skips_http_when_node_unavailable(self):
+        http_call = AsyncMock(return_value="http")
+        browser_call = AsyncMock(return_value="browser")
+        with patch.object(ruishu, "is_available", return_value=False):
+            result = await venue.run_with_fallback(
+                is_write=False, http_call=http_call, browser_call=browser_call
+            )
+        self.assertEqual(result, "browser")
+        http_call.assert_not_awaited()
+        browser_call.assert_awaited_once()
+
+    async def test_read_falls_back_on_challenge_400_and_login_required(self):
+        for exc in (
+            ruishu.ChallengeError("request_failed", "boom"),
+            ruishu.BootstrapError("request_failed", "boot"),
+            venue.RequestRejected("request_failed", "400", status_code=400),
+            venue.RequestRejected("request_failed", "412", status_code=412),
+            SourceError("structure_changed", "bad"),
+            venue.login_required(),
+            httpx.ConnectError("down"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with patch.object(ruishu, "is_available", return_value=True):
+                    result = await venue.run_with_fallback(
+                        is_write=False,
+                        http_call=AsyncMock(side_effect=exc),
+                        browser_call=AsyncMock(return_value="fallback"),
+                    )
+                self.assertEqual(result, "fallback")
+
+    async def test_read_never_falls_back_on_rate_limit(self):
+        browser_call = AsyncMock(return_value="fallback")
+        with patch.object(ruishu, "is_available", return_value=True):
+            with self.assertRaises(venue.RateLimited):
+                await venue.run_with_fallback(
+                    is_write=False,
+                    http_call=AsyncMock(side_effect=venue.RateLimited()),
+                    browser_call=browser_call,
+                )
+        browser_call.assert_not_awaited()
+
+    async def test_write_falls_back_only_on_pre_send_or_412(self):
+        for exc in (
+            ruishu.ChallengeError("request_failed", "boom"),
+            ruishu.BootstrapError("request_failed", "boot"),
+            venue.RequestRejected("request_failed", "412", status_code=412),
+        ):
+            with self.subTest(exc=repr(exc)):
+                with patch.object(ruishu, "is_available", return_value=True):
+                    result = await venue.run_with_fallback(
+                        is_write=True,
+                        http_call=AsyncMock(side_effect=exc),
+                        browser_call=AsyncMock(return_value="browser"),
+                    )
+                self.assertEqual(result, "browser")
+
+    async def test_write_never_falls_back_on_ambiguous_or_400_or_429(self):
+        for exc in (
+            venue.RateLimited(),
+            venue.BookingUnknown(),
+            venue.RequestRejected("request_failed", "400", status_code=400),
+            venue.RequestRejected("request_failed", "403", status_code=403),
+            httpx.ReadTimeout("timeout"),
+            TimeoutError(),
+        ):
+            with self.subTest(exc=repr(exc)):
+                browser_call = AsyncMock(return_value="browser")
+                with patch.object(ruishu, "is_available", return_value=True):
+                    with self.assertRaises(type(exc)):
+                        await venue.run_with_fallback(
+                            is_write=True,
+                            http_call=AsyncMock(side_effect=exc),
+                            browser_call=browser_call,
+                        )
+                browser_call.assert_not_awaited()
+
+    async def test_booking_response_preserves_pre_send_error(self):
+        class FailingPage:
+            async def evaluate(self, script, argument):
+                raise ruishu.BootstrapError("request_failed", "boot fail")
+
+        with self.assertRaises(ruishu.BootstrapError):
+            await venue.booking_response(FailingPage(), {"data": "[]"})
+
+
 if __name__ == "__main__":
     unittest.main()

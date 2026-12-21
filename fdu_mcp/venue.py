@@ -17,15 +17,20 @@
   登录态 GET  /reservation/site/appointment/appointment-list?p=1&pageSize=1&type=0
 """
 import json
+import logging
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal, TypeVar
 from urllib.parse import quote
 
+import httpx
 from playwright.async_api import Error as BrowserError
 from pydantic import BaseModel
 
 from . import browser, credentials, live, ruishu
 from .parsers import SourceError, Status, TZ
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 ORIGIN = "https://booking.fudan.edu.cn"
 TOPIC = 48
@@ -401,12 +406,20 @@ class BookingUnknown(Exception):
 class RequestRejected(SourceError):
     """An explicit HTTP access rejection, not an ambiguous transport result."""
 
+    def __init__(self, status: Status, message: str, *, status_code: int | None = None):
+        super().__init__(status, message)
+        self.status_code = status_code
+
 
 def check_http(status: int) -> None:
     if status == 429:
         raise RateLimited()
     if status in (400, 403, 412):
-        raise RequestRejected("request_failed", f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。")
+        raise RequestRejected(
+            "request_failed",
+            f"预约系统返回 HTTP {status}，这次请求没有通过站点校验。",
+            status_code=status,
+        )
     if status == 401:
         raise login_required()
     if not 200 <= status < 300:
@@ -464,12 +477,48 @@ def open_http_session(*, client=None, scope: str | None = "venue") -> ruishu.Rui
     )
 
 
+def can_fallback_to_browser(error: BaseException, *, is_write: bool) -> bool:
+    """Return True when it is safe to retry a failed HTTP venue call in Chromium."""
+    if isinstance(error, (RateLimited, BookingUnknown)):
+        return False
+    if isinstance(error, ruishu.PreSendError):
+        return True
+    if isinstance(error, RequestRejected):
+        if is_write:
+            # Only HTTP 412 confirms the WAF blocked the write before business logic.
+            return error.status_code == 412
+        return True
+    if is_write:
+        return False
+    if isinstance(error, SourceError):
+        return error.status in {"request_failed", "structure_changed", "login_required"}
+    return isinstance(error, (httpx.HTTPError, OSError, TimeoutError, ValueError))
+
+
+async def run_with_fallback(
+    *,
+    is_write: bool,
+    http_call: Callable[[], Awaitable[_T]],
+    browser_call: Callable[[], Awaitable[_T]],
+) -> _T:
+    """Run ``http_call`` first and fall back to ``browser_call`` when safe."""
+    if not ruishu.is_available():
+        return await browser_call()
+    try:
+        return await http_call()
+    except Exception as error:
+        if not can_fallback_to_browser(error, is_write=is_write):
+            raise
+        logger.info("HTTP venue path failed (%s); falling back to browser.", type(error).__name__)
+        return await browser_call()
+
+
 async def booking_response(page, fields: dict[str, str]) -> dict:
     """Only successful or explicitly rejected writes have a definitive result."""
     try:
         text = await page_post(page, LAUNCH_PATH, fields)
         raw = json.loads(text)
-    except (RateLimited, RequestRejected):
+    except (RateLimited, RequestRejected, ruishu.PreSendError):
         raise
     except SourceError as error:
         if error.status == "login_required":

@@ -32,6 +32,19 @@ from bs4 import BeautifulSoup
 from . import http_session
 from .parsers import SourceError
 
+
+class PreSendError(SourceError):
+    """Failure guaranteed to happen before the target request reaches the server."""
+
+
+class ChallengeError(PreSendError):
+    """Failed to fetch or execute the challenge script."""
+
+
+class BootstrapError(PreSendError):
+    """Pre-request cookie-free bootstrap failed."""
+
+
 DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko)"
@@ -166,7 +179,7 @@ async def _run_node_sandbox(
 ) -> list[str]:
     node = shutil.which("node")
     if node is None:
-        raise SourceError("request_failed", "未找到 Node.js，无法执行预约平台验证脚本。")
+        raise ChallengeError("request_failed", "未找到 Node.js，无法执行预约平台验证脚本。")
     payload = json.dumps(
         {
             "envPath": str(ENV_SCRIPT),
@@ -190,18 +203,18 @@ async def _run_node_sandbox(
     except asyncio.TimeoutError as error:
         proc.kill()
         await proc.wait()
-        raise SourceError("request_failed", "预约平台验证脚本执行超时。") from error
+        raise ChallengeError("request_failed", "预约平台验证脚本执行超时。") from error
     if proc.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace").strip().splitlines()
         hint = detail[-1] if detail else f"exit {proc.returncode}"
-        raise SourceError("request_failed", f"预约平台验证脚本执行失败（{hint}）。")
+        raise ChallengeError("request_failed", f"预约平台验证脚本执行失败（{hint}）。")
     try:
         result = json.loads(stdout.decode("utf-8"))
     except ValueError as error:
-        raise SourceError("request_failed", "预约平台验证脚本返回无效结果。") from error
+        raise ChallengeError("request_failed", "预约平台验证脚本返回无效结果。") from error
     updates = result.get("cookieUpdates")
     if not isinstance(updates, list) or not updates:
-        raise SourceError("request_failed", "预约平台验证脚本未生成 Cookie。")
+        raise ChallengeError("request_failed", "预约平台验证脚本未生成 Cookie。")
     return [str(item) for item in updates]
 
 
@@ -217,7 +230,7 @@ async def solve_challenge(
     parsed_page = urlsplit(page_url)
     origin_host = parsed_page.hostname or ""
     if parsed_page.scheme != "https" or not origin_host:
-        raise SourceError("request_failed", "预约平台验证地址无效。")
+        raise ChallengeError("request_failed", "预约平台验证地址无效。")
 
     elements, raw_scripts = parse_challenge_html(response.text)
     scripts: list[str] = []
@@ -228,13 +241,16 @@ async def solve_challenge(
         script_url = urljoin(page_url, src)
         parsed_script = urlsplit(script_url)
         if parsed_script.scheme != "https" or parsed_script.hostname != origin_host:
-            raise SourceError("request_failed", "预约平台验证脚本的地址无效。")
-        script_response = await client.get(
-            script_url,
-            headers={"User-Agent": user_agent, "Referer": page_url},
-        )
+            raise ChallengeError("request_failed", "预约平台验证脚本的地址无效。")
+        try:
+            script_response = await client.get(
+                script_url,
+                headers={"User-Agent": user_agent, "Referer": page_url},
+            )
+        except httpx.HTTPError as error:
+            raise ChallengeError("request_failed", "预约平台验证脚本加载失败。") from error
         if script_response.status_code != 200:
-            raise SourceError("request_failed", "预约平台验证脚本加载失败。")
+            raise ChallengeError("request_failed", "预约平台验证脚本加载失败。")
         scripts.append(script_response.text)
 
     initial_cookies = {
@@ -312,10 +328,13 @@ class RuiShuSession:
     async def _bootstrap_unlocked(self) -> None:
         url = self._build_url(self.bootstrap_path)
         # Send a cookie-free GET so stale verification cookies cannot trigger 400.
-        response = await self.client.get(
-            url,
-            headers={"User-Agent": self.user_agent, "Cookie": ""},
-        )
+        try:
+            response = await self.client.get(
+                url,
+                headers={"User-Agent": self.user_agent, "Cookie": ""},
+            )
+        except httpx.HTTPError as error:
+            raise BootstrapError("request_failed", "预约平台的访问验证连接失败。") from error
         if is_challenge(response):
             await solve_challenge(self.client, response, user_agent=self.user_agent)
             self._prepared = True
@@ -325,7 +344,7 @@ class RuiShuSession:
             self._prepared = True
             self._post_ready = True
             return
-        raise SourceError("request_failed", f"预约平台的访问验证失败（HTTP {response.status_code}）。")
+        raise BootstrapError("request_failed", f"预约平台的访问验证失败（HTTP {response.status_code}）。")
 
     async def bootstrap(self) -> None:
         async with self._lock:
