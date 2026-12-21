@@ -1,12 +1,14 @@
 """体育场馆查询与预约（booking.fudan.edu.cn，专题 48）。
 
-站点前面是瑞数 WAF：直接发的请求一律 412，POST 还要求一个由页面质询 JS 现场生成的
-动态后缀，纯 HTTP 客户端构造不出来。所以本模块不自己拼请求：
+站点前面是瑞数 WAF：直接发的请求一律 412。本模块支持两种通道：
 
-* 读写都在已登录持久化浏览器的预约页里发起，GET 用页面内 ``fetch``，POST 用页面内
-  ``XMLHttpRequest`` + ``FormData``，动态后缀由页面自己补上；
-* 浏览器带 ``--disable-blink-features=AutomationControlled`` 且 UA 不含
-  ``HeadlessChrome``——WAF 会识别自动化浏览器并下发无效 cookie（表现为 API 回 400）。
+* **轻量 HTTP 通道（``ruishu.RuiShuSession`` / ``HttpPage``）**：用 Node.js ``vm``
+  配合极简补环境（``ruishu_env.js``，移植自 DanXi-swift PR #647）同步求解 412 ``$_ts``
+  质询 Cookie，随后直连 ``httpx`` 发起读写。实测 POST（``launch`` / ``appointment-cancel``）
+  不需要动态 URL 后缀，但必须携带匹配的 ``Origin`` 和 ``Referer``（否则回空 400）；
+* **持久化浏览器通道（默认 CLI/MCP 回退）**：读写都在已登录持久化浏览器的预约页里发起，
+  GET 用页面内 ``fetch``，POST 用页面内 ``XMLHttpRequest`` + ``FormData``；浏览器带
+  ``--disable-blink-features=AutomationControlled`` 且 UA 不含 ``HeadlessChrome``。
 
 接口来自 ehall / fdu-cli 两个参考实现：
   场馆   GET  /reservation/api/topic/resource-list?id=48&pageSize=200
@@ -22,7 +24,7 @@ from urllib.parse import quote
 from playwright.async_api import Error as BrowserError
 from pydantic import BaseModel
 
-from . import browser, credentials, live
+from . import browser, credentials, live, ruishu
 from .parsers import SourceError, Status, TZ
 
 ORIGIN = "https://booking.fudan.edu.cn"
@@ -431,6 +433,35 @@ async def page_post(page, path: str, fields: dict[str, str]) -> str:
         raise structure_error()
     check_http(status)
     return text or ""
+
+
+class HttpPage:
+    """Adapt a ``ruishu.RuiShuSession`` to the ``page.evaluate`` contract used above."""
+
+    def __init__(self, session: ruishu.RuiShuSession):
+        self.session = session
+
+    async def evaluate(self, script: str, argument: Any) -> list[Any]:
+        if isinstance(argument, str):
+            status, text = await self.session.get(argument)
+            return [status, text]
+        if isinstance(argument, list) and len(argument) == 3:
+            path, fields, timeout_ms = argument
+            timeout_s = max(1.0, float(timeout_ms) / 1000.0)
+            status, text = await self.session.post(path, fields, timeout=timeout_s)
+            return [status, text]
+        raise structure_error()
+
+
+def open_http_session(*, client=None, scope: str | None = "venue") -> ruishu.RuiShuSession:
+    """Open a direct RuiShu-aware HTTP session configured for booking.fudan.edu.cn."""
+    return ruishu.RuiShuSession(
+        ORIGIN,
+        referer=HOME,
+        bootstrap_path=ruishu.BOOTSTRAP_PATH,
+        client=client,
+        scope=scope,
+    )
 
 
 async def booking_response(page, fields: dict[str, str]) -> dict:
