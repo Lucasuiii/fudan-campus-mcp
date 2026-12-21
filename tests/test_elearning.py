@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
 from fdu_mcp import credentials, elearning, live
 from fdu_mcp.parsers import SourceError
 
@@ -16,6 +18,97 @@ def reply(payload, *, status=200, headers=None):
 
 
 class ElearningTest(unittest.IsolatedAsyncioTestCase):
+    def file_op(self, **kwargs):
+        return live.ElearningQuery(source="elearning", operation="read_file",
+                                  course_id="7", file_id="14", **kwargs)
+
+    async def test_file_read_uses_scoped_metadata_and_returns_only_page_text(self):
+        m = {"id": 14, "context_type": "Course", "context_id": 7, "size": 100,
+             "display_name": "test.pdf", "content-type": "application/pdf",
+             "url": f"{elearning.ORIGIN}/files/14/download?verifier=private"}
+        async def fake_download(_request, _url, destination):
+            destination.write_bytes(b"%PDF-test")
+        with patch.object(elearning, "fetch_json", AsyncMock(return_value=(m, ""))) as meta, \
+             patch.object(elearning.shutil, "which", return_value="/fake/pdftotext"), \
+             patch.object(elearning, "download_pdf", AsyncMock(side_effect=fake_download)), \
+             patch.object(elearning, "extract_pdf_pages", AsyncMock(return_value=[
+                 elearning.FilePage(page=2, text="Example"),
+             ])):
+            out = await elearning.read(None, self.file_op(first_page=2))
+        self.assertTrue(meta.call_args.args[1].endswith("/api/v1/courses/7/files/14"))
+        self.assertEqual(out.file_pages[0].page, 2)
+        self.assertNotIn("verifier", out.model_dump_json())
+
+    async def test_file_does_not_download_if_locked_or_cross_course(self):
+        for fields in ({"locked_for_user": True}, {"context_id": 99}):
+            with patch.object(elearning, "fetch_json", AsyncMock(return_value=({"id": 14, **fields}, ""))), \
+                 patch.object(elearning, "download_pdf", AsyncMock()) as download:
+                with self.assertRaises(SourceError):
+                    await elearning.read(None, self.file_op())
+                download.assert_not_awaited()
+
+    async def test_pdf_downloader_never_follows_untrusted_redirect(self):
+        async def respond(request):
+            self.assertEqual(request.url.host, elearning.HOST)
+            return httpx.Response(302, headers={"location": "https://untrusted.invalid/file"})
+        transport = httpx.MockTransport(respond)
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": []}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=transport, **{k: v for k, v in kw.items() if k != "scope"})):
+            path = Path(directory) / "out.pdf"
+            with self.assertRaises(SourceError) as error:
+                await elearning.download_pdf(session, f"{elearning.ORIGIN}/files/14/download", path)
+            self.assertEqual(error.exception.status, "structure_changed")
+            self.assertFalse(path.exists())
+
+    async def test_pdf_storage_receives_no_canvas_cookies(self):
+        hosts = []
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"%PDF-example"
+        async def respond(request):
+            hosts.append(request.url.host)
+            if request.url.host == elearning.HOST:
+                self.assertEqual(request.headers["cookie"], "session=fixture")
+                return httpx.Response(302, headers={
+                    "location": f"https://{elearning.PDF_STORAGE_HOST}/object?signature=fixture",
+                })
+            self.assertNotIn("cookie", request.headers)
+            self.assertNotIn("referer", request.headers)
+            return httpx.Response(200, headers={"content-type": "application/pdf"}, stream=Stream())
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": [
+            {"name": "session", "value": "fixture", "domain": elearning.HOST, "secure": True},
+        ]}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond), **{k: v for k, v in kw.items() if k != "scope"})):
+            await elearning.download_pdf(session, f"{elearning.ORIGIN}/files/14/download",
+                                         Path(directory) / "out.pdf")
+        self.assertEqual(hosts, [elearning.HOST, elearning.PDF_STORAGE_HOST])
+
+    async def test_pdf_downloader_enforces_actual_bytes_and_header(self):
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"%PDF-example"
+        async def respond(request):
+            return httpx.Response(200, headers={"content-type": "application/pdf"}, stream=Stream())
+        transport = httpx.MockTransport(respond)
+        session = AsyncMock()
+        session.storage_state.return_value = {"cookies": []}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(elearning.http_session, "direct_client",
+                          side_effect=lambda **kw: httpx.AsyncClient(transport=transport, **{k: v for k, v in kw.items() if k != "scope"})):
+            path = Path(directory) / "out.pdf"
+            url = f"{elearning.ORIGIN}/files/14/download"
+            await elearning.download_pdf(session, url, path)
+            self.assertEqual(path.read_bytes(), b"%PDF-example")
+            with patch.object(elearning, "PDF_MAX_BYTES", 5), self.assertRaises(SourceError) as error:
+                await elearning.download_pdf(session, url, path)
+            self.assertEqual(error.exception.status, "unsupported")
+
     async def test_course_files_return_preview_without_signed_queries(self):
         payload = [{"id": 14, "display_name": "示例.pdf", "size": 120, "url": "https://example.invalid/?verifier=fake"},
                    {"id": 15, "display_name": "隐藏.pdf", "hidden_for_user": True}]
@@ -144,7 +237,7 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
         cases = (
             ({"status": "unauthorized"}, "unsupported"),
             ({"status": "未授权", "errors": [{"message": "用户无权执行该操作"}]}, "unsupported"),
-            ({"status": "unauthenticated"}, "login_required"),
+            ({"status": "unauthenticated", "errors": [{"message": "not authorized"}]}, "login_required"),
         )
         for payload, expected in cases:
             request.get.return_value = reply(payload, status=401)
@@ -159,9 +252,9 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
                 "name": "Unit 2",
                 "items_count": 3,
                 "items": [
-                    {"id": 1, "type": "File", "content_id": 7179273, "title": "Unit 2.pdf"},
+                    {"id": 1, "type": "File", "content_id": 173, "title": "Unit 2.pdf"},
                     {"id": 2, "type": "Page", "content_id": 999, "title": "Intro"},
-                    {"id": 4, "type": "File", "content_id": 7179273, "title": "Unit 2 duplicate.pdf"},
+                    {"id": 4, "type": "File", "content_id": 173, "title": "Unit 2 duplicate.pdf"},
                 ],
             },
             {
@@ -169,24 +262,40 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
                 "name": "After-class Practice",
                 "items_count": 1,
                 "items": [
-                    {"id": 3, "type": "File", "content_id": 7179274, "title": "Practice 3.mp3"},
+                    {"id": 3, "type": "File", "content_id": 174, "title": "Practice 3.mp3"},
                 ],
             },
         ]
         with patch.object(elearning, "fetch_json", AsyncMock(side_effect=SourceError("unsupported", "未开放"))), \
                 patch.object(elearning, "rows", AsyncMock(return_value=modules)):
             result = await elearning.read(None, live.ElearningQuery(
-                source="elearning", operation="files", course_id="21531", page=1, size=1,
+                source="elearning", operation="files", course_id="7", page=1, size=1,
             ))
             filtered = await elearning.read(None, live.ElearningQuery(
-                source="elearning", operation="files", course_id="21531", keyword="practice",
+                source="elearning", operation="files", course_id="7", keyword="practice",
             ))
         self.assertEqual(result.status, "ok")
         self.assertTrue(result.has_more_pages)
-        self.assertEqual([(i.id, i.title, i.excerpt) for i in result.items], [("7179273", "Unit 2.pdf", "Unit 2")])
-        self.assertEqual(result.items[0].url, elearning.ORIGIN + "/courses/21531/files/7179273")
-        self.assertEqual([i.id for i in filtered.items], ["7179274"])
+        self.assertEqual([(i.id, i.title, i.excerpt) for i in result.items], [("173", "Unit 2.pdf", "Unit 2")])
+        self.assertEqual(result.items[0].url, elearning.ORIGIN + "/courses/7/files/173")
+        self.assertEqual([i.id for i in filtered.items], ["174"])
         self.assertFalse(filtered.has_more_pages)
+
+    async def test_incomplete_module_fetches_its_own_items_and_propagates_failure(self):
+        operation = live.ElearningQuery(source="elearning", operation="files", course_id="7")
+        modules = [{"id": 9, "name": "Unit", "items_count": 2, "items": [],
+                    "items_url": "https://untrusted.invalid/"}]
+        files = [{"type": "File", "content_id": 12, "title": "Notes.pdf"},
+                 {"type": "File", "content_id": 13, "title": "Hidden.pdf", "hidden_for_user": True}]
+        with patch.object(elearning, "rows", AsyncMock(side_effect=[modules, files])) as rows:
+            result = await elearning.course_module_files(None, operation, None)
+        self.assertEqual([item.id for item in result.items], ["12"])
+        rows.assert_awaited_with(None, "/api/v1/courses/7/modules/9/items", [])
+        error = SourceError("request_failed", "fixture")
+        with patch.object(elearning, "rows", AsyncMock(side_effect=[modules, error])):
+            with self.assertRaises(SourceError) as caught:
+                await elearning.course_module_files(None, operation, None)
+        self.assertEqual(caught.exception.status, "request_failed")
 
     def test_announcement_excerpt_is_plain_text(self):
         item = elearning.parse_item({"id": 3, "context_code": "course_7",

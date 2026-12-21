@@ -100,6 +100,8 @@ def _is_permission_denied_401(data) -> bool:
     if not isinstance(data, dict):
         return False
     status = str(data.get("status") or "").strip().lower()
+    if status in {"unauthenticated", "未认证"}:
+        return False
     if status in {"unauthorized", "未授权"}:
         return True
     errors = data.get("errors")
@@ -270,22 +272,23 @@ async def course_module_files(request, operation, keyword: str | None) -> Result
     needle = keyword.casefold() if keyword else None
 
     for module in modules:
+        if module.get("published") is False:
+            continue
         module_name = module.get("name")
         module_label = module_name.strip() if isinstance(module_name, str) and module_name.strip() else None
         raw_items = module.get("items")
-        if not isinstance(raw_items, list):
-            raw_items = []
         items_count = module.get("items_count")
-        items_url = module.get("items_url")
-        if (isinstance(items_count, int) and items_count > len(raw_items)
-                and isinstance(items_url, str) and trusted(items_url)):
-            items_path = urlsplit(items_url).path
-            if items_path.startswith(f"/api/v1/courses/{course_id}/modules/"):
-                with suppress(SourceError):
-                    raw_items = await rows(request, items_path, [])
+        if raw_items is None and items_count == 0:
+            continue
+        if not isinstance(raw_items, list) or (isinstance(items_count, int) and items_count > len(raw_items)):
+            module_id = str(module.get("id", ""))
+            if not IDENTIFIER.fullmatch(module_id):
+                raise changed("eLearning 课程单元缺少有效编号。")
+            raw_items = await rows(request, f"/api/v1/courses/{course_id}/modules/{module_id}/items", [])
 
         for row in raw_items:
-            if not isinstance(row, dict) or row.get("type") != "File" or row.get("published") is False:
+            if (not isinstance(row, dict) or row.get("type") != "File"
+                    or row.get("published") is False or row.get("hidden_for_user") is True):
                 continue
             file_id = str(row.get("content_id", ""))
             title = row.get("title")
