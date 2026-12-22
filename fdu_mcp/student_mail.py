@@ -353,38 +353,47 @@ async def download_attachment(client, item, remaining_budget):
         headers = {
             "Host": host_header,
             "Accept-Encoding": "identity",
+            "Connection": "close",
         }
         extensions = {}
         try:
             ipaddress.ip_address(sni_hostname)
         except ValueError:
             extensions["sni_hostname"] = sni_hostname
-        async with client.stream("GET", connect_url, headers=headers, extensions=extensions) as response:
-            if response.status_code in {301, 302, 303, 307, 308}:
-                location = response.headers.get("location")
-                if not location:
-                    raise p.SourceError("request_failed", "附件下载重定向缺少目标地址，邮件尚未发送。")
-                next_url = urljoin(original_url, location)
-                original_url, connect_url, host_header, sni_hostname = await asyncio.to_thread(
-                    _resolve_pinned_url, next_url
-                )
-                continue
-            if response.status_code != 200:
-                raise p.SourceError("request_failed", f"附件下载失败（HTTP {response.status_code}），邮件尚未发送。")
-            encoding = response.headers.get("content-encoding", "identity").strip().lower()
-            if encoding and encoding != "identity":
-                raise p.SourceError("invalid_input", "附件响应使用了不支持的压缩编码，邮件尚未发送。")
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > limit:
-                raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
-            buf = bytearray()
-            async for chunk in response.aiter_raw(chunk_size=65536):
-                if len(buf) + len(chunk) > limit:
+        hop_client = client if client is not None else httpx.AsyncClient(
+            timeout=DOWNLOAD_TIMEOUT, follow_redirects=False, trust_env=False
+        )
+        hop_client.cookies.clear()
+        try:
+            async with hop_client.stream("GET", connect_url, headers=headers, extensions=extensions) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise p.SourceError("request_failed", "附件下载重定向缺少目标地址，邮件尚未发送。")
+                    next_url = urljoin(original_url, location)
+                    original_url, connect_url, host_header, sni_hostname = await asyncio.to_thread(
+                        _resolve_pinned_url, next_url
+                    )
+                    continue
+                if response.status_code != 200:
+                    raise p.SourceError("request_failed", f"附件下载失败（HTTP {response.status_code}），邮件尚未发送。")
+                encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if encoding and encoding != "identity":
+                    raise p.SourceError("invalid_input", "附件响应使用了不支持的压缩编码，邮件尚未发送。")
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > limit:
                     raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
-                buf.extend(chunk)
-            filename = sanitize_filename(item.file_name, item.file_id)
-            maintype, subtype = resolve_mime_type(item.mime_type, filename)
-            return filename, maintype, subtype, bytes(buf)
+                buf = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=65536):
+                    if len(buf) + len(chunk) > limit:
+                        raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
+                    buf.extend(chunk)
+                filename = sanitize_filename(item.file_name, item.file_id)
+                maintype, subtype = resolve_mime_type(item.mime_type, filename)
+                return filename, maintype, subtype, bytes(buf)
+        finally:
+            if client is None:
+                await hop_client.aclose()
     raise p.SourceError("request_failed", "附件下载重定向次数过多，邮件尚未发送。")
 
 
@@ -394,12 +403,11 @@ async def fetch_attachments(files):
     downloaded = []
     remaining = MAX_TOTAL_ATTACHMENT_BYTES
     async with asyncio.timeout(TOTAL_DOWNLOAD_TIMEOUT):
-        async with httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT, follow_redirects=False, trust_env=False) as client:
-            for item in files:
-                parsed = item if isinstance(item, OpenAIFile) else OpenAIFile.model_validate(item)
-                entry = await download_attachment(client, parsed, remaining)
-                remaining -= len(entry[3])
-                downloaded.append(entry)
+        for item in files:
+            parsed = item if isinstance(item, OpenAIFile) else OpenAIFile.model_validate(item)
+            entry = await download_attachment(None, parsed, remaining)
+            remaining -= len(entry[3])
+            downloaded.append(entry)
     return downloaded
 
 

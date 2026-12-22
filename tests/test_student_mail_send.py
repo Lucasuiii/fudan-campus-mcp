@@ -176,6 +176,58 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_download_attachment_isolates_same_ip_hosts_and_cookies(self):
+        seen = []
+        created_clients = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((
+                request.url.host,
+                request.headers.get("Host"),
+                request.headers.get("Cookie"),
+                request.headers.get("Connection"),
+                request.extensions.get("sni_hostname"),
+            ))
+            if request.headers.get("Host") == "a.example.com":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": "https://b.example.com/file.pdf",
+                        "Set-Cookie": "session=secret_from_a; Path=/",
+                    },
+                )
+            return httpx.Response(200, stream=httpx.ByteStream(b"OKDATA"))
+
+        real_async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(handler)
+
+        def make_client(**kwargs):
+            client = real_async_client(transport=transport, **kwargs)
+            created_clients.append(client)
+            return client
+
+        item = student_mail.OpenAIFile(
+            download_url="https://a.example.com/start",
+            file_id="file_iso",
+            file_name="file.pdf",
+            mime_type="application/pdf",
+        )
+        with patch.object(
+            student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")
+        ), patch.object(student_mail.httpx, "AsyncClient", side_effect=make_client):
+            result = await student_mail.fetch_attachments([item])
+
+        self.assertEqual(result, [("file.pdf", "application", "pdf", b"OKDATA")])
+        self.assertEqual(len(created_clients), 2)
+        self.assertIsNot(created_clients[0], created_clients[1])
+        self.assertEqual(
+            seen,
+            [
+                ("93.184.216.34", "a.example.com", None, "close", "a.example.com"),
+                ("93.184.216.34", "b.example.com", None, "close", "b.example.com"),
+            ],
+        )
+
     async def test_download_attachment_rejects_non_identity_encoding(self):
         import gzip
 
