@@ -18,7 +18,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import make_msgid, parsedate_to_datetime
 from typing import Literal
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -304,7 +304,7 @@ def resolve_mime_type(raw, filename):
     return "application", "octet-stream"
 
 
-def validate_download_url(url):
+def _resolve_pinned_url(url):
     parsed = urlsplit((url or "").strip())
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise p.SourceError("invalid_input", "附件下载地址必须为不含凭证的 HTTPS 链接。")
@@ -318,6 +318,7 @@ def validate_download_url(url):
         raise p.SourceError("request_failed", "无法解析附件下载地址，邮件尚未发送。") from None
     if not infos:
         raise p.SourceError("request_failed", "无法解析附件下载地址，邮件尚未发送。")
+    pinned_ip = None
     for info in infos:
         ip_text = info[4][0].split("%", 1)[0]
         try:
@@ -326,29 +327,58 @@ def validate_download_url(url):
             raise p.SourceError("invalid_input", "附件下载地址解析结果无效。") from None
         if not addr.is_global:
             raise p.SourceError("invalid_input", "附件下载地址不允许指向私有或保留地址。")
-    return parsed.geturl()
+        if pinned_ip is None:
+            pinned_ip = addr
+    formatted_ip = f"[{pinned_ip}]" if pinned_ip.version == 6 else str(pinned_ip)
+    connect_netloc = formatted_ip if port == 443 else f"{formatted_ip}:{port}"
+    connect_url = urlunsplit(("https", connect_netloc, parsed.path or "/", parsed.query, ""))
+    display_host = f"[{host}]" if ":" in host else host
+    host_header = display_host if port == 443 else f"{display_host}:{port}"
+    return parsed.geturl(), connect_url, host_header, host
+
+
+def validate_download_url(url):
+    original_url, *_ = _resolve_pinned_url(url)
+    return original_url
 
 
 async def download_attachment(client, item, remaining_budget):
     limit = min(MAX_ATTACHMENT_BYTES, remaining_budget)
     if limit <= 0:
         raise p.SourceError("invalid_input", "附件总大小超过上限（15 MiB）。")
-    url = await asyncio.to_thread(validate_download_url, item.download_url)
+    original_url, connect_url, host_header, sni_hostname = await asyncio.to_thread(
+        _resolve_pinned_url, item.download_url
+    )
     for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
-        async with client.stream("GET", url) as response:
+        headers = {
+            "Host": host_header,
+            "Accept-Encoding": "identity",
+        }
+        extensions = {}
+        try:
+            ipaddress.ip_address(sni_hostname)
+        except ValueError:
+            extensions["sni_hostname"] = sni_hostname
+        async with client.stream("GET", connect_url, headers=headers, extensions=extensions) as response:
             if response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("location")
                 if not location:
                     raise p.SourceError("request_failed", "附件下载重定向缺少目标地址，邮件尚未发送。")
-                url = await asyncio.to_thread(validate_download_url, urljoin(url, location))
+                next_url = urljoin(original_url, location)
+                original_url, connect_url, host_header, sni_hostname = await asyncio.to_thread(
+                    _resolve_pinned_url, next_url
+                )
                 continue
             if response.status_code != 200:
                 raise p.SourceError("request_failed", f"附件下载失败（HTTP {response.status_code}），邮件尚未发送。")
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if encoding and encoding != "identity":
+                raise p.SourceError("invalid_input", "附件响应使用了不支持的压缩编码，邮件尚未发送。")
             declared = response.headers.get("content-length")
             if declared and declared.isdigit() and int(declared) > limit:
                 raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
             buf = bytearray()
-            async for chunk in response.aiter_bytes():
+            async for chunk in response.aiter_raw(chunk_size=65536):
                 if len(buf) + len(chunk) > limit:
                     raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
                 buf.extend(chunk)

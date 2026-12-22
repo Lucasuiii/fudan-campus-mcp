@@ -138,12 +138,24 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_download_attachment_streams_and_validates_redirects(self):
+        seen = []
+
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.host == "start.example.com":
+            seen.append((
+                request.url.host,
+                request.headers.get("Host"),
+                request.headers.get("Accept-Encoding"),
+                request.extensions.get("sni_hostname"),
+            ))
+            if request.headers.get("Host") == "start.example.com":
                 return httpx.Response(302, headers={"Location": "https://cdn.example.com/doc.pdf"})
-            if request.url.host == "cdn.example.com":
-                return httpx.Response(200, content=b"PDFDATA", headers={"Content-Length": "7"})
+            if request.headers.get("Host") == "cdn.example.com":
+                return httpx.Response(200, stream=httpx.ByteStream(b"PDFDATA"), headers={"Content-Length": "7"})
             return httpx.Response(404)
+
+        def fake_dns(host, port, type=0):
+            ip = "93.184.216.34" if host == "start.example.com" else "93.184.216.35"
+            return _fake_addrinfo(ip)
 
         transport = httpx.MockTransport(handler)
         item = student_mail.OpenAIFile(
@@ -152,10 +164,33 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
             file_name="doc.pdf",
             mime_type="application/pdf",
         )
-        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+        with patch.object(student_mail.socket, "getaddrinfo", side_effect=fake_dns):
             async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
                 result = await student_mail.download_attachment(client, item, 1024)
         self.assertEqual(result, ("doc.pdf", "application", "pdf", b"PDFDATA"))
+        self.assertEqual(
+            seen,
+            [
+                ("93.184.216.34", "start.example.com", "identity", "start.example.com"),
+                ("93.184.216.35", "cdn.example.com", "identity", "cdn.example.com"),
+            ],
+        )
+
+    async def test_download_attachment_rejects_non_identity_encoding(self):
+        import gzip
+
+        compressed = gzip.compress(b"A" * 1024)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=compressed, headers={"Content-Encoding": "gzip"})
+
+        transport = httpx.MockTransport(handler)
+        item = student_mail.OpenAIFile(download_url="https://cdn.example.com/bomb.bin", file_id="file_bomb")
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+            async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+                with self.assertRaises(p.SourceError) as ctx:
+                    await student_mail.download_attachment(client, item, 1024 * 1024)
+        self.assertEqual(ctx.exception.status, "invalid_input")
 
     async def test_download_attachment_blocks_redirect_to_private_ip(self):
         def handler(request: httpx.Request) -> httpx.Response:
@@ -174,7 +209,7 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_attachment_enforces_size_limit(self):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"x" * 20)
+            return httpx.Response(200, stream=httpx.ByteStream(b"x" * 20))
 
         transport = httpx.MockTransport(handler)
         item = student_mail.OpenAIFile(download_url="https://cdn.example.com/big.bin", file_id="file_big")
