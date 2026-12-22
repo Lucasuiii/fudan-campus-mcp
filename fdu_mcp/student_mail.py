@@ -1,9 +1,12 @@
 """Read and send student cloud mail through the school's documented servers."""
 import asyncio
 import imaplib
+import ipaddress
 import json
+import mimetypes
 import re
 import smtplib
+import socket
 import ssl
 import unicodedata
 from contextlib import suppress
@@ -15,9 +18,11 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import make_msgid, parsedate_to_datetime
 from typing import Literal
+from urllib.parse import urljoin, urlsplit
 
+import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from . import credentials, parsers as p
 
@@ -27,8 +32,27 @@ HELPER = credentials.RN_HELPER.with_name("read-rn-mail-credential")
 ADDRESS = re.compile(r"[A-Za-z0-9._+-]+@m\.fudan\.edu\.cn\Z", re.I)
 BODY_LIMIT = 65536
 KEYWORD_SCAN_LIMIT = 200
+MAX_ATTACHMENTS = 5
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 20.0
+TOTAL_DOWNLOAD_TIMEOUT = 45.0
+MAX_DOWNLOAD_REDIRECTS = 3
+MIME_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}\Z")
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 INTERNAL_DATE = re.compile(rb'\bINTERNALDATE "([^"]+)"', re.I)
+
+
+class OpenAIFile(BaseModel):
+    download_url: str = Field(min_length=1, description="Temporary HTTPS download URL injected by OpenAI.")
+    file_id: str = Field(min_length=1, description="File identifier injected by OpenAI.")
+    mime_type: str = Field(default="", description="Optional MIME type of the file.")
+    file_name: str = Field(default="", description="Optional original filename.")
+
+    @field_validator("mime_type", "file_name", mode="before")
+    @classmethod
+    def _coerce_optional_str(cls, value):
+        return "" if value is None else value
 
 
 class Message(BaseModel):
@@ -55,6 +79,7 @@ class SendResult(BaseModel):
     message_id: str | None = None
     accepted_recipients: list[str] | None = None
     rejected_recipients: list[str] | None = None
+    attachment_count: int | None = None
 
 
 def parse_message(uid, payload, full, text_limit=10000):
@@ -251,7 +276,104 @@ def recipient(address):
     return parsed.addr_spec
 
 
-def submit(to, cc, subject, body):
+def sanitize_filename(name, fallback="attachment"):
+    for candidate in (name, fallback, "attachment"):
+        raw = str(candidate or "")
+        leaf = raw.replace("\\", "/").rsplit("/", 1)[-1]
+        cleaned = "".join(char for char in leaf if ord(char) >= 32 and ord(char) != 127).strip().strip(".")
+        if cleaned:
+            if len(cleaned) > 180:
+                stem, dot, ext = cleaned.rpartition(".")
+                if dot and stem and len(ext) <= 16:
+                    cleaned = f"{stem[:180 - len(ext) - 1]}.{ext}"
+                else:
+                    cleaned = cleaned[:180]
+            return cleaned
+    return "attachment"
+
+
+def resolve_mime_type(raw, filename):
+    value = (raw or "").split(";", 1)[0].strip().lower()
+    if MIME_TOKEN.fullmatch(value):
+        maintype, subtype = value.split("/", 1)
+        return maintype, subtype
+    guessed, _ = mimetypes.guess_type(filename)
+    if guessed and MIME_TOKEN.fullmatch(guessed.lower()):
+        maintype, subtype = guessed.lower().split("/", 1)
+        return maintype, subtype
+    return "application", "octet-stream"
+
+
+def validate_download_url(url):
+    parsed = urlsplit((url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise p.SourceError("invalid_input", "附件下载地址必须为不含凭证的 HTTPS 链接。")
+    host = parsed.hostname.rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        raise p.SourceError("invalid_input", "附件下载地址不允许指向本地或内网主机。")
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise p.SourceError("request_failed", "无法解析附件下载地址，邮件尚未发送。") from None
+    if not infos:
+        raise p.SourceError("request_failed", "无法解析附件下载地址，邮件尚未发送。")
+    for info in infos:
+        ip_text = info[4][0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(ip_text)
+        except ValueError:
+            raise p.SourceError("invalid_input", "附件下载地址解析结果无效。") from None
+        if not addr.is_global:
+            raise p.SourceError("invalid_input", "附件下载地址不允许指向私有或保留地址。")
+    return parsed.geturl()
+
+
+async def download_attachment(client, item, remaining_budget):
+    limit = min(MAX_ATTACHMENT_BYTES, remaining_budget)
+    if limit <= 0:
+        raise p.SourceError("invalid_input", "附件总大小超过上限（15 MiB）。")
+    url = await asyncio.to_thread(validate_download_url, item.download_url)
+    for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
+        async with client.stream("GET", url) as response:
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    raise p.SourceError("request_failed", "附件下载重定向缺少目标地址，邮件尚未发送。")
+                url = await asyncio.to_thread(validate_download_url, urljoin(url, location))
+                continue
+            if response.status_code != 200:
+                raise p.SourceError("request_failed", f"附件下载失败（HTTP {response.status_code}），邮件尚未发送。")
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > limit:
+                raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
+            buf = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(buf) + len(chunk) > limit:
+                    raise p.SourceError("invalid_input", "附件大小超过限制（单文件 10 MiB，总计 15 MiB）。")
+                buf.extend(chunk)
+            filename = sanitize_filename(item.file_name, item.file_id)
+            maintype, subtype = resolve_mime_type(item.mime_type, filename)
+            return filename, maintype, subtype, bytes(buf)
+    raise p.SourceError("request_failed", "附件下载重定向次数过多，邮件尚未发送。")
+
+
+async def fetch_attachments(files):
+    if len(files) > MAX_ATTACHMENTS:
+        raise p.SourceError("invalid_input", f"单封邮件最多支持 {MAX_ATTACHMENTS} 个附件。")
+    downloaded = []
+    remaining = MAX_TOTAL_ATTACHMENT_BYTES
+    async with asyncio.timeout(TOTAL_DOWNLOAD_TIMEOUT):
+        async with httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+            for item in files:
+                parsed = item if isinstance(item, OpenAIFile) else OpenAIFile.model_validate(item)
+                entry = await download_attachment(client, parsed, remaining)
+                remaining -= len(entry[3])
+                downloaded.append(entry)
+    return downloaded
+
+
+def submit(to, cc, subject, body, attachments=None):
     try:
         recipients = list(dict.fromkeys(recipient(value) for value in to))
         copied = [value for value in dict.fromkeys(recipient(value) for value in cc) if value not in recipients]
@@ -269,6 +391,9 @@ def submit(to, cc, subject, body):
     mail["Date"] = datetime.now(p.TZ)
     mail["Message-ID"] = message_id = make_msgid(domain="m.fudan.edu.cn")
     mail.set_content(body)
+    attached = attachments or []
+    for filename, maintype, subtype, data in attached:
+        mail.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
     envelope = recipients + copied
     client = smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context())
     try:
@@ -290,17 +415,26 @@ def submit(to, cc, subject, body):
         return SendResult(status="partial" if rejected else "ok", message_id=message_id,
                           message="服务器只接收了发给部分收件人的邮件。" if rejected else "学校邮件服务器已接收。",
                           accepted_recipients=[address for address in envelope if address not in refused],
-                          rejected_recipients=rejected)
+                          rejected_recipients=rejected,
+                          attachment_count=len(attached) if attached else None)
     finally:
         with suppress(OSError):
             client.close()
 
 
-async def send(to, cc, subject, body, confirm):
+async def send(to, cc, subject, body, confirm, attachments=None):
     if confirm is not True:
-        return SendResult(status="invalid_input", message="请先展示收件人、抄送、主题和正文，并在用户确认后发送。")
+        return SendResult(status="invalid_input", message="请先展示收件人、抄送、主题、正文和附件，并在用户确认后发送。")
+    downloaded = None
+    if attachments:
+        try:
+            downloaded = await fetch_attachments(attachments)
+        except p.SourceError as error:
+            return SendResult(status=error.status, message=str(error))
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+            return SendResult(status="request_failed", message="附件下载失败，邮件尚未发送。")
     try:
-        return await asyncio.to_thread(submit, to, cc, subject, body)
+        return await asyncio.to_thread(submit, to, cc, subject, body, downloaded)
     except p.SourceError as error:
         return SendResult(status=error.status, message=str(error))
     except (smtplib.SMTPException, OSError, ValueError, TypeError):

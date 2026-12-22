@@ -1,15 +1,35 @@
 import smtplib
+import socket
 import unittest
 from unittest.mock import patch
 
-from fdu_mcp import credentials, student_mail
+import httpx
+
+from fdu_mcp import __main__ as main_mod
+from fdu_mcp import credentials, parsers as p, student_mail
+
+
+def _fake_addrinfo(ip):
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    return [(family, socket.SOCK_STREAM, 6, "", (ip, 443))]
 
 
 class SendMailTest(unittest.IsolatedAsyncioTestCase):
-    async def test_unconfirmed_never_connects(self):
-        with patch.object(student_mail, "submit") as submit:
-            result = await student_mail.send(["recipient@example.invalid"], [], "Test", "Body", False)
+    async def test_unconfirmed_never_connects_or_downloads(self):
+        attachment = student_mail.OpenAIFile(
+            download_url="https://files.example.com/a.pdf",
+            file_id="file_1",
+            file_name="a.pdf",
+            mime_type="application/pdf",
+        )
+        with patch.object(student_mail, "submit") as submit, patch.object(
+            student_mail, "fetch_attachments"
+        ) as fetch:
+            result = await student_mail.send(
+                ["recipient@example.invalid"], [], "Test", "Body", False, [attachment]
+            )
         self.assertEqual(result.status, "invalid_input")
+        fetch.assert_not_called()
         submit.assert_not_called()
 
     def test_smtp_uses_configured_from_and_reports_partial_acceptance(self):
@@ -23,7 +43,32 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.accepted_recipients, ["recipient@example.invalid"])
         self.assertEqual(result.rejected_recipients, ["copy@example.invalid"])
         self.assertEqual(str(client.send_message.call_args.args[0]["From"]), "fictional@m.fudan.edu.cn")
+        self.assertIsNone(result.attachment_count)
         client.send_message.assert_called_once()
+
+    def test_smtp_attaches_raw_bytes_and_metadata(self):
+        payload = b"%PDF-1.4\nhello"
+        with patch.object(student_mail, "mail_credential", return_value=credentials.Credential(
+            "fictional@m.fudan.edu.cn", "fictional",
+        )), patch.object(student_mail.smtplib, "SMTP_SSL") as smtp:
+            client = smtp.return_value
+            client.send_message.return_value = {}
+            result = student_mail.submit(
+                ["recipient@example.invalid"],
+                [],
+                "带附件测试",
+                "正文",
+                [("报告.pdf", "application", "pdf", payload)],
+            )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.attachment_count, 1)
+        sent_msg = client.send_message.call_args.args[0]
+        self.assertEqual(sent_msg.get_content_type(), "multipart/mixed")
+        attachments = list(sent_msg.iter_attachments())
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "报告.pdf")
+        self.assertEqual(attachments[0].get_content_type(), "application/pdf")
+        self.assertEqual(attachments[0].get_payload(decode=True), payload)
 
     def test_connection_drop_during_send_is_unknown_and_never_retried(self):
         with patch.object(student_mail, "mail_credential", return_value=credentials.Credential(
@@ -33,3 +78,119 @@ class SendMailTest(unittest.IsolatedAsyncioTestCase):
             result = student_mail.submit(["recipient@example.invalid"], [], "测试", "正文")
         self.assertEqual(result.status, "delivery_unknown")
         smtp.return_value.send_message.assert_called_once()
+
+    def test_openai_file_schema_and_tool_meta(self):
+        schema = student_mail.OpenAIFile.model_json_schema()
+        self.assertEqual(
+            set(schema["properties"].keys()),
+            {"download_url", "file_id", "mime_type", "file_name"},
+        )
+        for prop in schema["properties"].values():
+            self.assertEqual(prop.get("type"), "string")
+        self.assertEqual(sorted(schema["required"]), ["download_url", "file_id"])
+
+        coerced = student_mail.OpenAIFile(
+            download_url="https://files.example.com/1",
+            file_id="file_abc",
+            mime_type=None,
+            file_name=None,
+        )
+        self.assertEqual(coerced.mime_type, "")
+        self.assertEqual(coerced.file_name, "")
+
+        tool = main_mod.server._tool_manager.get_tool("fudan_student_mail_send")
+        self.assertIsNotNone(tool)
+        self.assertEqual(tool.meta, {"openai/fileParams": ["attachments"]})
+        attachments_schema = tool.parameters["properties"]["attachments"]
+        self.assertEqual(attachments_schema.get("type"), "array")
+        self.assertNotIn("attachments", tool.parameters.get("required", []))
+
+    def test_sanitize_filename_and_resolve_mime(self):
+        self.assertEqual(student_mail.sanitize_filename("../../evil\r\nname.pdf", "file_1"), "evilname.pdf")
+        self.assertEqual(student_mail.sanitize_filename(r"C:\tmp\paper.docx", "file_1"), "paper.docx")
+        self.assertEqual(student_mail.sanitize_filename("", "file_1"), "file_1")
+        self.assertEqual(student_mail.resolve_mime_type("Application/PDF; charset=binary", "a.bin"), ("application", "pdf"))
+        self.assertEqual(student_mail.resolve_mime_type("not-a-mime", "report.pdf"), ("application", "pdf"))
+        self.assertEqual(student_mail.resolve_mime_type("", "unknown.ext12345"), ("application", "octet-stream"))
+
+    def test_validate_download_url_blocks_unsafe_targets(self):
+        for bad in (
+            "http://example.com/file.pdf",
+            "https://user:pass@example.com/file.pdf",
+            "https://localhost/file.pdf",
+            "https://service.local/file.pdf",
+        ):
+            with self.assertRaises(p.SourceError):
+                student_mail.validate_download_url(bad)
+
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("127.0.0.1")):
+            with self.assertRaises(p.SourceError):
+                student_mail.validate_download_url("https://example.com/file.pdf")
+
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("169.254.169.254")):
+            with self.assertRaises(p.SourceError):
+                student_mail.validate_download_url("https://example.com/file.pdf")
+
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+            self.assertEqual(
+                student_mail.validate_download_url("https://example.com/file.pdf"),
+                "https://example.com/file.pdf",
+            )
+
+    async def test_download_attachment_streams_and_validates_redirects(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "start.example.com":
+                return httpx.Response(302, headers={"Location": "https://cdn.example.com/doc.pdf"})
+            if request.url.host == "cdn.example.com":
+                return httpx.Response(200, content=b"PDFDATA", headers={"Content-Length": "7"})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        item = student_mail.OpenAIFile(
+            download_url="https://start.example.com/file",
+            file_id="file_123",
+            file_name="doc.pdf",
+            mime_type="application/pdf",
+        )
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+            async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+                result = await student_mail.download_attachment(client, item, 1024)
+        self.assertEqual(result, ("doc.pdf", "application", "pdf", b"PDFDATA"))
+
+    async def test_download_attachment_blocks_redirect_to_private_ip(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "https://internal.example.com/secret"})
+
+        def fake_dns(host, port, type=0):
+            return _fake_addrinfo("10.0.0.5" if host == "internal.example.com" else "93.184.216.34")
+
+        transport = httpx.MockTransport(handler)
+        item = student_mail.OpenAIFile(download_url="https://start.example.com/file", file_id="file_123")
+        with patch.object(student_mail.socket, "getaddrinfo", side_effect=fake_dns):
+            async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+                with self.assertRaises(p.SourceError) as ctx:
+                    await student_mail.download_attachment(client, item, 1024)
+        self.assertEqual(ctx.exception.status, "invalid_input")
+
+    async def test_download_attachment_enforces_size_limit(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * 20)
+
+        transport = httpx.MockTransport(handler)
+        item = student_mail.OpenAIFile(download_url="https://cdn.example.com/big.bin", file_id="file_big")
+        with patch.object(student_mail.socket, "getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+            async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+                with self.assertRaises(p.SourceError) as ctx:
+                    await student_mail.download_attachment(client, item, 10)
+        self.assertEqual(ctx.exception.status, "invalid_input")
+
+    async def test_send_returns_request_failed_on_download_error_without_leaking_url(self):
+        secret_url = "https://files.example.com/secret?token=supersecret"
+        item = student_mail.OpenAIFile(download_url=secret_url, file_id="file_1", file_name="a.pdf")
+        with patch.object(
+            student_mail, "fetch_attachments", side_effect=httpx.ConnectTimeout("timeout")
+        ), patch.object(student_mail, "submit") as submit:
+            result = await student_mail.send(["recipient@example.invalid"], [], "Test", "Body", True, [item])
+        self.assertEqual(result.status, "request_failed")
+        self.assertNotIn("supersecret", result.message)
+        submit.assert_not_called()

@@ -61,17 +61,24 @@ async def fudan_student_mail_read(uid: MailUID) -> student_mail.Result:
     return await student_mail.query(uid=uid, limit=1)
 
 
-@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
-                          "idempotentHint": False, "openWorldHint": True})
+@server.tool(
+    annotations={"readOnlyHint": False, "destructiveHint": False,
+                 "idempotentHint": False, "openWorldHint": True},
+    meta={"openai/fileParams": ["attachments"]},
+)
 async def fudan_student_mail_send(
     to: Annotated[list[str], Field(min_length=1)],
     subject: Annotated[str, Field(min_length=1)],
     body: Annotated[str, Field(min_length=1)],
     confirm: StrictBool = False,
     cc: list[str] | None = None,
+    attachments: Annotated[
+        list[student_mail.OpenAIFile],
+        Field(max_length=student_mail.MAX_ATTACHMENTS, description="可选附件列表（由 OpenAI fileParams 注入）。"),
+    ] = [],
 ) -> student_mail.SendResult:
-    """从复旦学生云邮箱发送纯文本邮件。先向用户展示收件人、抄送、主题和正文，收到对这封邮件的明确发送授权后才传 confirm=true。结果未知时先核对，避免重复发送。"""
-    return await student_mail.send(to, cc or [], subject, body, confirm)
+    """从复旦学生云邮箱发送邮件，支持可选附件。先向用户展示收件人、抄送、主题、正文及附件名，收到对这封邮件的明确发送授权后才传 confirm=true。结果未知时先核对，避免重复发送。"""
+    return await student_mail.send(to, cc or [], subject, body, confirm, attachments or None)
 
 
 @server.tool(annotations=READ_ONLY)
