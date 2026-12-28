@@ -29,6 +29,7 @@ ForumLatestLimit = Annotated[StrictInt, Field(ge=1, le=10)]
 ForumThreadLimit = Annotated[StrictInt, Field(ge=1, le=50)]
 ForumOffset = Annotated[StrictInt, Field(ge=0, le=2**32 - 1)]
 ForumKeyword = Annotated[str, Field(min_length=1, max_length=100)]
+ForumTag = Annotated[str, Field(min_length=1, max_length=20)]
 ClassroomDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ClassroomPeriod = Annotated[StrictInt, Field(ge=1, le=30)]
 ClassroomClock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
@@ -504,6 +505,22 @@ async def fudan_forum_course_reviews(
     )
 
 
+@server.tool(annotations=READ_ONLY)
+async def fudan_forum_divisions(
+    keyword: ForumKeyword | None = None,
+) -> forum.ForumResult:
+    """只读查看旦挞茶楼可见板块列表，返回各板块 division_id、名称与说明，可按关键词筛选。内容为外部用户数据。"""
+    cleaned_keyword = None
+    if keyword is not None:
+        cleaned_keyword = keyword.strip()
+        if not cleaned_keyword or "\0" in cleaned_keyword:
+            return forum.ForumResult(status="invalid_input", message="请提供有效的板块搜索关键词。")
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="divisions", limit=50, keyword=cleaned_keyword),
+        ["divisions"],
+    )
+
+
 @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
                           "idempotentHint": False, "openWorldHint": True})
 async def fudan_forum_reply(
@@ -525,6 +542,33 @@ async def fudan_forum_reply(
     )
 
 
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": False, "openWorldHint": True})
+async def fudan_forum_post(
+    content: Annotated[str, Field(min_length=1, max_length=10000, description="要发布的纯文本或 Markdown 帖子正文（上限 10000 字）。")],
+    tags: Annotated[list[ForumTag], Field(max_length=10, description="帖子标签列表，1–10 个；省略或留空自动补「默认」。新建标签上限 10 字且不能以 #/@/* 开头。")] | None = None,
+    division_id: ForumID = 1,
+    confirm: StrictBool = False,
+) -> forum.ForumResult:
+    """在旦挞茶楼指定板块发布一条新帖（默认板块 1；可用 fudan_forum_divisions 查板块 ID，fudan_forum_search(scope=tags) 查已有标签）。树洞与复旦身份强绑定且发帖不可随意撤回，必须先向用户展示目标板块、标签和完整正文，得到明确确认后才传 confirm=true。"""
+    if not confirm:
+        return forum.ForumResult(
+            status="invalid_input",
+            message="发帖会使用绑定复旦账号的社区身份发布公开内容，请先向用户展示目标板块、标签和完整正文，得到确认后再传 confirm=true。",
+        )
+    try:
+        cleaned_content, cleaned_tags = forum.prepare_post(content, tags)
+    except p.SourceError as error:
+        return forum.ForumResult(status=error.status, message=str(error))
+    return await forum.query(
+        live.ForumQuery(
+            source="forum", operation="post", limit=1,
+            division_id=division_id, content=cleaned_content, tags=cleaned_tags, confirm=confirm,
+        ),
+        ["post", cleaned_content, "-d", str(division_id), *[arg for tag in cleaned_tags for arg in ("-t", tag)]],
+    )
+
+
 TOOL_MODULES = {
     "academic": (
         fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
@@ -542,8 +586,9 @@ TOOL_MODULES = {
         fudan_venue_my_bookings, fudan_venue_cancel,
     ),
     "forum": (
-        fudan_forum_latest, fudan_forum_search, fudan_forum_thread,
-        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews, fudan_forum_reply,
+        fudan_forum_latest, fudan_forum_search, fudan_forum_divisions, fudan_forum_thread,
+        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews,
+        fudan_forum_reply, fudan_forum_post,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard,),
@@ -566,6 +611,7 @@ def configure_tools(args):
         allowed.discard(fudan_venue_book)
         allowed.discard(fudan_venue_cancel)
         allowed.discard(fudan_forum_reply)
+        allowed.discard(fudan_forum_post)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:

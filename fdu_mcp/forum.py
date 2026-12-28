@@ -21,10 +21,20 @@ from .parsers import SourceError, Status, TZ
 SOURCE = "旦挞 · 茶楼"
 MAX_TEXT = 2000
 MAX_FIRST_FLOOR_TEXT = 20000
+MAX_CONTENT_LEN = 10000
+MAX_POST_TAGS = 10
+MAX_TAG_LEN = 20
+DEFAULT_TAG = "默认"
 ACTIVITY_ORDER = "time_updated"
 TAGS_CACHE = "tags-cache.json"
 DANKE_CACHE = "danke-courses-cache.json"
 TAGS_CACHE_TTL = 6 * 60 * 60
+
+
+class Division(BaseModel):
+    division_id: int
+    name: str
+    description: str | None = None
 
 
 class Tag(BaseModel):
@@ -107,6 +117,7 @@ class ForumResult(BaseModel):
     fetched_at: datetime | None = None
     items: list[Post] | None = None
     tags: list[Tag] | None = None
+    divisions: list[Division] | None = None
     messages: list[Message] | None = None
     course_groups: list[CourseGroupSummary] | None = None
     course: CourseSummary | None = None
@@ -222,6 +233,30 @@ def read_tags(payload, keyword: str, limit: int) -> list[Tag]:
         tag.name,
     ))
     return matches[:limit]
+
+
+def read_divisions(payload, keyword: str | None, limit: int) -> list[Division]:
+    if not isinstance(payload, list):
+        raise ValueError
+    needle = (keyword or "").strip().casefold()
+    if "\0" in needle:
+        raise SourceError("invalid_input", "请提供有效的板块搜索关键词。")
+    out = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("division_id", row.get("id"))
+        name = row.get("name")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            continue
+        if not isinstance(name, str) or not name.strip():
+            continue
+        desc = row.get("description")
+        desc_text = desc.strip()[:MAX_TEXT] if isinstance(desc, str) and desc.strip() else None
+        if needle and needle not in name.casefold() and (not desc_text or needle not in desc_text.casefold()):
+            continue
+        out.append(Division(division_id=raw_id, name=name.strip(), description=desc_text))
+    return out[:limit]
 
 
 def _read_cache_list(root: Path, filename: str, field: str) -> list | None:
@@ -393,6 +428,8 @@ def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
         return "/holes", params
     if request.operation == "tags":
         return "/tags", {}
+    if request.operation == "divisions":
+        return "/divisions", {}
     if request.operation == "messages":
         return "/messages", {"not_read": "true"} if request.unread_only else {}
     if request.operation == "favorites":
@@ -480,6 +517,12 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
                 status="ok" if tags else "empty", tags=tags, fetched_at=datetime.now(TZ),
                 message="标签搜索成功。" if tags else "没有匹配的标签。",
             )
+        if request.operation == "divisions":
+            divisions = read_divisions(payload, request.keyword, request.limit)
+            return ForumResult(
+                status="ok" if divisions else "empty", divisions=divisions, fetched_at=datetime.now(TZ),
+                message="板块列表读取成功。" if divisions else "没有匹配的板块。",
+            )
         if request.operation == "messages":
             messages = read_messages(payload, request.limit)
             return ForumResult(
@@ -487,7 +530,7 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
                 message="消息读取成功。" if messages else "没有符合条件的通知消息。",
             )
         if request.operation == "reply":
-            if not isinstance(payload, dict) or not isinstance(payload.get("id"), int):
+            if not isinstance(payload, dict) or isinstance(payload.get("id"), bool) or not isinstance(payload.get("id"), int):
                 raise ValueError("unexpected reply payload")
             item = Post(
                 hole_id=int(payload.get("hole_id") or request.hole_id),
@@ -499,16 +542,66 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
                 status="ok", items=[item], fetched_at=datetime.now(TZ),
                 message=f"已成功回复 #{item.hole_id}（楼层 {item.floor_id}）。",
             )
+        if request.operation == "post":
+            if not isinstance(payload, dict):
+                raise ValueError("unexpected post payload")
+            raw_hole_id = payload.get("id", payload.get("hole_id"))
+            if isinstance(raw_hole_id, bool) or not isinstance(raw_hole_id, int) or raw_hole_id <= 0:
+                raise ValueError("unexpected post payload")
+            raw_div = payload.get("division_id", request.division_id)
+            division_id = (
+                int(raw_div) if isinstance(raw_div, int) and not isinstance(raw_div, bool) and raw_div > 0
+                else request.division_id
+            )
+            floors = payload.get("floors") if isinstance(payload.get("floors"), dict) else {}
+            first_floor = floors.get("first_floor") if isinstance(floors.get("first_floor"), dict) else {}
+            raw_floor_id = first_floor.get("id", first_floor.get("floor_id"))
+            floor_id = (
+                int(raw_floor_id) if isinstance(raw_floor_id, int) and not isinstance(raw_floor_id, bool)
+                else None
+            )
+            raw_tags = payload.get("tags") if isinstance(payload.get("tags"), list) else []
+            tag_names = [
+                str(entry["name"]) for entry in raw_tags
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]
+            ]
+            content = first_floor.get("content") if isinstance(first_floor.get("content"), str) else request.content
+            item = Post(
+                hole_id=int(raw_hole_id),
+                floor_id=floor_id,
+                division_id=division_id,
+                created_at=payload.get("time_created") if isinstance(payload.get("time_created"), str) else None,
+                updated_at=payload.get("time_updated") if isinstance(payload.get("time_updated"), str) else None,
+                tags=tag_names or request.tags or None,
+                **excerpt(content, MAX_FIRST_FLOOR_TEXT),
+            )
+            tag_summary = f"（标签：{'、'.join(item.tags)}）" if item.tags else ""
+            return ForumResult(
+                status="ok", items=[item], fetched_at=datetime.now(TZ),
+                message=f"已成功发布新帖 #{item.hole_id}（分区 {item.division_id}）{tag_summary}。",
+            )
         items = read_posts(request.operation, payload, request.limit, offset=request.offset)
+        message = "查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。"
+        if request.operation == "view":
+            rows = payload["floors"] if isinstance(payload, dict) else payload
+            if any(str(row["hole_id"]) != str(request.hole_id) for row in rows[:request.limit] if not row.get("deleted")):
+                raise ValueError("unexpected thread")
+            next_offset = request.offset + request.limit
+            if len(rows) >= request.limit and next_offset <= 2**32 - 1:
+                message += f" 如需继续查，使用 offset={next_offset}。"
         return ForumResult(
             status="ok" if items else "empty", items=items, fetched_at=datetime.now(TZ),
-            message="查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。",
+            message=message,
         )
     except SourceError as error:
         return ForumResult(status=error.status, message=str(error))
     except (browser.BrowserError, OSError, TimeoutError, subprocess.TimeoutExpired):
         return ForumResult(status="request_failed", message="树洞客户端启动失败或查询超时。")
     except (AttributeError, KeyError, TypeError, ValueError):
+        if request.operation == "reply":
+            return ForumResult(status="request_failed", message=forum_vpn.REPLY_UNKNOWN)
+        if request.operation == "post":
+            return ForumResult(status="request_failed", message=forum_vpn.POST_UNKNOWN)
         return ForumResult(status="structure_changed", message="树洞响应字段无法识别。")
 
 
@@ -520,6 +613,22 @@ async def _load_tags(root: Path, fetch_tags):
     if isinstance(rows, list):
         _write_cache_list(root, TAGS_CACHE, "tags", rows)
     return rows
+
+
+def _invalidate_tags_cache_if_needed(root: Path | None, submitted_tags: list[str]) -> None:
+    if root is None or not submitted_tags:
+        return
+    cached = _read_cache_list(root, TAGS_CACHE, "tags")
+    if cached is None:
+        return
+    known = {
+        str(row["name"]).casefold()
+        for row in cached
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    if any(tag.casefold() not in known for tag in submitted_tags):
+        with suppress(OSError):
+            (root / "forum" / TAGS_CACHE).unlink(missing_ok=True)
 
 
 def _validate_reply(request: live.ForumQuery) -> str:
@@ -534,6 +643,42 @@ def _validate_reply(request: live.ForumQuery) -> str:
     if request.hole_id is None:
         raise SourceError("invalid_input", "回复需要指定目标洞号。")
     return text
+
+
+def prepare_post(content: str | None, tags: list[str] | None) -> tuple[str, list[str]]:
+    text = (content or "").strip()
+    if not text or "\0" in text:
+        raise SourceError("invalid_input", "请提供有效的帖子内容。")
+    if len(text) > MAX_CONTENT_LEN:
+        raise SourceError("invalid_input", f"帖子正文不能超过 {MAX_CONTENT_LEN} 字。")
+    if not tags:
+        return text, [DEFAULT_TAG]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            raise SourceError("invalid_input", "标签必须为文本字符串。")
+        name = raw.strip()
+        if not name or "\0" in name or "\r" in name or "\n" in name:
+            raise SourceError("invalid_input", "标签不能为空，也不能包含换行或控制字符。")
+        if len(name) > MAX_TAG_LEN:
+            raise SourceError("invalid_input", f"单个标签不能超过 {MAX_TAG_LEN} 个字符。")
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(name)
+    if len(cleaned) > MAX_POST_TAGS:
+        raise SourceError("invalid_input", f"每次发帖最多附加 {MAX_POST_TAGS} 个标签。")
+    return text, cleaned
+
+
+def _validate_post(request: live.ForumQuery) -> tuple[str, list[str]]:
+    if not request.confirm:
+        raise SourceError(
+            "invalid_input",
+            "发帖会使用绑定复旦账号的社区身份发布公开内容，请先向用户展示目标板块、标签和完整正文，得到确认后再传 confirm=true。",
+        )
+    return prepare_post(request.content, request.tags)
 
 
 async def read_from_browser(context, root, request: live.ForumQuery) -> ForumResult:
@@ -556,24 +701,45 @@ async def read_from_browser(context, root, request: live.ForumQuery) -> ForumRes
                 data={"content": text}, post=True,
             ),
         )
+    if request.operation == "post":
+        try:
+            text, tags = _validate_post(request)
+        except SourceError as error:
+            return ForumResult(status=error.status, message=str(error))
+        result = await answer(
+            request,
+            lambda: forum_vpn.read_in_browser(
+                context, root, f"/divisions/{request.division_id}/holes", {},
+                data={"content": text, "tags": [{"name": name} for name in tags]}, post=True,
+            ),
+        )
+        if result.status == "ok":
+            _invalidate_tags_cache_if_needed(root, tags)
+        return result
 
     async def read_page(page):
         return await forum_vpn.read_in_browser(context, root, *endpoint(page))
 
-    return await answer(request, lambda: load_pages(request, read_page))
+    return await answer(request, lambda: load_pages(request, read_page, page_size=30))
 
 
-async def load_pages(request, load):
+async def load_pages(request, load, *, page_size=10):
     if request.operation != "view" or request.limit <= 10:
         return await load(request)
     rows = []
     ids = set()
     while len(rows) < request.limit:
-        size = min(10, request.limit - len(rows))
+        size = min(page_size, request.limit - len(rows))
         offset = request.offset + len(rows)
         if offset > 2**32 - 1:
             raise SourceError("invalid_input", "楼层偏移超出支持范围。")
-        page = await load(request.model_copy(update={"offset": offset, "limit": size}))
+        try:
+            page = await load(request.model_copy(update={"offset": offset, "limit": size}))
+        except forum_vpn.PageRejected:
+            if size <= 10:
+                raise
+            page_size = 10
+            continue
         if isinstance(page, dict):
             page = page["floors"]
         if not isinstance(page, list):
@@ -585,6 +751,10 @@ async def load_pages(request, load):
             ids.add(row["id"])
         rows.extend(chunk)
         if len(chunk) < size:
+            if len(chunk) in (10, 20):
+                # Some gateways silently clamp the requested size.
+                page_size = len(chunk)
+                continue
             break
     return rows
 
@@ -601,9 +771,16 @@ async def answer_safe_courses(request: live.ForumQuery, root: Path, fetch_json) 
 
 
 async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
+    text = ""
+    tags: list[str] = []
     if request.operation == "reply":
         try:
             text = _validate_reply(request)
+        except SourceError as error:
+            return ForumResult(status=error.status, message=str(error))
+    elif request.operation == "post":
+        try:
+            text, tags = _validate_post(request)
         except SourceError as error:
             return ForumResult(status=error.status, message=str(error))
     elif request.operation == "courses" and request.course_id is None and request.group_id is None and not (request.keyword or "").strip():
@@ -611,7 +788,7 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
 
     if os.environ.get("FDU_FORUM_CONNECTION") != "webvpn" or os.environ.get("FDU_FORUM_CLI"):
         if request.operation in {
-            "tags", "messages", "reply", "courses",
+            "tags", "divisions", "messages", "reply", "post", "courses",
             "favorites", "subscriptions", "my_holes", "my_floors",
         } or request.tag:
             if not Path(os.environ.get("FDU_FORUM_CLI", str(Path(__file__).resolve().parent.parent / "bin" / "danta"))).is_file():
@@ -625,8 +802,15 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
         return await answer(request, lambda: asyncio.to_thread(run_cli, args))
 
     try:
-        active = await live.relay(browser.state_dir(), request, ForumResult)
+        active = await live.relay(
+            browser.state_dir(), request, ForumResult,
+            require_reply=request.operation in {"reply", "post"},
+        )
     except (OSError, TimeoutError, ValueError):
+        if request.operation == "reply":
+            return ForumResult(status="request_failed", message=forum_vpn.REPLY_UNKNOWN)
+        if request.operation == "post":
+            return ForumResult(status="request_failed", message=forum_vpn.POST_UNKNOWN)
         return ForumResult(status="request_failed", message="无法从 RN 登录浏览器读取树洞。")
     if active is not None:
         return active
@@ -646,6 +830,17 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
             request,
             lambda: forum_vpn.read(f"/holes/{request.hole_id}/floors", {}, data={"content": text}, post=True),
         )
+    if request.operation == "post":
+        result = await answer(
+            request,
+            lambda: forum_vpn.read(
+                f"/divisions/{request.division_id}/holes", {},
+                data={"content": text, "tags": [{"name": name} for name in tags]}, post=True,
+            ),
+        )
+        if result.status == "ok":
+            _invalidate_tags_cache_if_needed(root, tags)
+        return result
     if request.operation == "view" and request.limit > 10:
         try:
             return await forum_vpn.read_with_session(lambda context, _root: read_from_browser(context, _root, request))

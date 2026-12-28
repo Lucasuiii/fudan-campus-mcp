@@ -16,6 +16,7 @@ AUTH_PATH = urlsplit(FORUM_AUTH).path
 DANKE_PATH = urlsplit(DANKE).path
 TIMETABLE_PATH = urlsplit(TIMETABLE).path
 THREAD_PATH = re.compile(re.escape(FORUM_PATH) + r"/holes/[1-9][0-9]{0,18}/floors\Z")
+DIVISION_HOLES_PATH = re.compile(re.escape(FORUM_PATH) + r"/divisions/[1-9][0-9]{0,18}/holes\Z")
 DANKE_GROUP_PATH = re.compile(re.escape(DANKE_PATH) + r"/group/[1-9][0-9]{0,18}\Z")
 DANKE_COURSE_PATH = re.compile(re.escape(DANKE_PATH) + r"/courses/[1-9][0-9]{0,18}(?:/reviews)?\Z")
 
@@ -34,10 +35,12 @@ async def fetch(context, url, *, method="GET", headers=None, data=None):
         allowed = (
             (path in (AUTH_PATH + "/login", AUTH_PATH + "/refresh") and not keys)
             or (THREAD_PATH.fullmatch(path) is not None and not keys)
+            or (DIVISION_HOLES_PATH.fullmatch(path) is not None and not keys)
         )
     elif method == "GET":
         allowed = (
             (path == FORUM_PATH + "/holes" and keys <= {"division_id", "length", "order", "tag"})
+            or (path == FORUM_PATH + "/divisions" and not keys)
             or (path == FORUM_PATH + "/tags" and not keys)
             or (path == FORUM_PATH + "/messages" and keys <= {"not_read"})
             or (path == FORUM_PATH + "/user/favorites" and keys <= {"length", "prefetch_length"})

@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fdu_mcp import campus_gateway, forum, live
 from fdu_mcp.__main__ import (
     fudan_forum_course_reviews,
+    fudan_forum_divisions,
     fudan_forum_latest,
     fudan_forum_messages,
     fudan_forum_my,
+    fudan_forum_post,
     fudan_forum_reply,
     fudan_forum_search,
     fudan_forum_thread,
@@ -127,6 +129,54 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0].offset for call in load.await_args_list], [20, 30])
         self.assertEqual(len(result), 16)
 
+    async def test_webvpn_pages_use_full_size_and_raw_offsets(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, offset=5, limit=50)
+        rows = [{"hole_id": 32, "id": i, "content": "a", "deleted": i == 1} for i in range(50)]
+        fetch = AsyncMock(side_effect=[rows[:30], {"floors": rows[30:]}])
+        with patch.object(forum_vpn, "read_in_browser", fetch):
+            result = await forum.read_from_browser(None, None, req)
+        self.assertEqual([c.args[3] for c in fetch.await_args_list],
+                         [{"offset": 5, "size": 30}, {"offset": 35, "size": 20}])
+        self.assertEqual(len(result.items), 49)
+        self.assertIn("offset=55", result.message)
+        with patch.object(forum_vpn, "read_in_browser", return_value=rows[:22]) as one:
+            result = await forum.read_from_browser(None, None, req)
+            one.assert_awaited_once()
+            self.assertEqual(len(result.items), 21)
+            self.assertNotIn("offset=", result.message)
+
+    async def test_clamped_and_rejected_page_keep_old_behavior(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, limit=30)
+        rows = [{"id": i} for i in range(22)]
+        rejected = forum_vpn.PageRejected("request_failed", "size")
+        for chunks in ([rows[:10], rows[10:20], rows[20:]], [rows[:20], rows[20:]],
+                       [rejected, rows[:10], rows[10:20], rows[20:]]):
+            load = AsyncMock(side_effect=chunks)
+            self.assertEqual(await forum.load_pages(req, load, page_size=30), rows)
+            self.assertEqual(load.await_count, len(chunks))
+            self.assertEqual(load.await_args.args[0].offset, 20)
+        for failure in (TimeoutError(), forum.SourceError("login_required", "login")):
+            load = AsyncMock(side_effect=failure)
+            with self.assertRaises(type(failure)):
+                await forum.load_pages(req, load, page_size=30)
+            load.assert_awaited_once()
+
+    async def test_duplicate_and_unrelated_floors_fail_closed(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, limit=30)
+        row = {"hole_id": 32, "id": 1, "content": "a"}
+        for bad in ([row, row], [dict(row, hole_id=91)]):
+            with patch.object(forum_vpn, "read_in_browser", return_value=bad):
+                result = await forum.read_from_browser(None, None, req)
+                self.assertEqual(result.status, "structure_changed")
+
+    async def test_only_read_size_error_allows_small_page_retry(self):
+        url = forum_vpn.FORUM + "/holes/32/floors?size=30"
+        for status, post in ((422, False), (400, True), (429, False)):
+            with patch.object(forum_vpn.campus_gateway, "fetch", return_value=AsyncMock(status=status)):
+                with self.assertRaises(forum.SourceError) as caught:
+                    await forum_vpn.request_json(None, url, post=post)
+                self.assertEqual(isinstance(caught.exception, forum_vpn.PageRejected), status == 422)
+
     async def test_gateway_only_sends_fixed_school_requests(self):
         context = AsyncMock()
         url = campus_gateway.TIMETABLE + "?b=HQ"
@@ -135,6 +185,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             url, method="GET", headers=None, data=None, max_redirects=0, timeout=12000,
         )
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/tags")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/divisions")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/messages?not_read=true")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/user/favorites?length=5&prefetch_length=0")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/subscriptions?length=5&prefetch_length=0")
@@ -142,6 +193,10 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/floors?offset=0&size=5&sort=desc")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes/32/floors", method="POST", data={"content": "ok"})
+        await campus_gateway.fetch(
+            context, campus_gateway.FORUM + "/divisions/1/holes",
+            method="POST", data={"content": "ok", "tags": [{"name": "默认"}]},
+        )
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses")
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/group/1")
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses/1/reviews")
@@ -150,15 +205,18 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             ("GET", "https://webvpn.fudan.edu.cn/http/unregistered/"),
             ("GET", campus_gateway.TIMETABLE + "?url=https://example.invalid/"),
             ("GET", campus_gateway.FORUM + "/tags?search=x"),
+            ("GET", campus_gateway.FORUM + "/divisions?bad=1"),
             ("GET", campus_gateway.FORUM + "/messages?bad=1"),
             ("GET", campus_gateway.FORUM + "/users/me/holes?bad=1"),
             ("GET", campus_gateway.DANKE + "/courses/1/unknown"),
             ("POST", campus_gateway.TIMETABLE),
             ("POST", campus_gateway.FORUM + "/holes"),
+            ("POST", campus_gateway.FORUM + "/divisions/0/holes"),
+            ("POST", campus_gateway.FORUM + "/divisions/1/holes?bad=1"),
         ):
             with self.assertRaises(SourceError):
                 await campus_gateway.fetch(context, target, method=method)
-        self.assertEqual(context.request.fetch.await_count, 12)
+        self.assertEqual(context.request.fetch.await_count, 14)
 
     async def test_gateway_restore_filters_expired_and_other_domains(self):
         active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
@@ -169,7 +227,8 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
                 active, {"domain": "id.fudan.edu.cn"},
                 {"domain": ".webvpn.fudan.edu.cn", "expires": 1},
             ])
-            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            if forum.os.name == "posix":
+                self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
             context = AsyncMock()
             await forum_vpn.restore_vpn(context, root)
             context.add_cookies.assert_awaited_once_with([active])
@@ -203,7 +262,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_webvpn_uses_fixed_floors_path(self):
         payload = [{"hole_id": 32, "id": 64, "content": "虚构楼层"}]
-        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                 patch.object(forum.live, "relay", new_callable=AsyncMock, return_value=None), \
                 patch.object(forum.forum_vpn, "read", new_callable=AsyncMock, return_value=payload) as fetch:
             result = await fudan_forum_thread(32, 5, 3)
@@ -218,12 +277,13 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+            with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                     patch.object(forum.browser, "state_dir", return_value=root):
                 async with live.serve(root, respond):
                     result = await fudan_forum_thread(32)
         self.assertEqual(result.status, "empty")
 
+    @unittest.skipUnless(forum.fcntl, "danta CLI requires POSIX")
     async def test_search_option_like_keyword_is_data(self):
         mock_reply = json.dumps([
             {"hole_id": 32, "id": 64, "content": "虚构" * 1200, "anonyname": "内部字段"},
@@ -242,6 +302,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.items[0].truncated)
         self.assertNotIn("内部字段", result.model_dump_json())
 
+    @unittest.skipUnless(forum.fcntl, "danta CLI requires POSIX")
     async def test_forum_login_error_does_not_return_cli_stderr(self):
         error = b"Not logged in. Run danta login. fictional token"
         with TemporaryDirectory() as directory, patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
@@ -283,7 +344,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             "tags": [{"id": 1, "name": "高数"}, {"id": 2, "name": "提问"}],
             "floors": {"first_floor": {"content": "题目求助"}},
         }]
-        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                 patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
                 patch.object(forum.forum_vpn, "read", AsyncMock(return_value=sample)) as fetch:
             result = await fudan_forum_latest(1, 5, tag=" 高数 ")
@@ -316,7 +377,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             "code": "reply", "has_read": False, "related_floor_id": 705,
             "data": {"hole_id": 321}, "time_created": "2026-12-08T10:00:00+08:00",
         }]
-        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                 patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
                 patch.object(forum.forum_vpn, "read", AsyncMock(return_value=payload)) as fetch:
             result = await fudan_forum_messages(unread_only=True, limit=10)
@@ -363,7 +424,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked.status, "invalid_input")
         post.assert_not_called()
 
-        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                 patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
                 patch.object(forum.forum_vpn, "read", AsyncMock(return_value={
                     "id": 888, "hole_id": 32, "content": "回复内容", "time_created": "t",
@@ -383,7 +444,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             "tags": [{"name": "收藏tag"}], "floors": {"first_floor": {"content": "首" * 3000}},
         }
         floor = {"id": 888, "hole_id": 77, "ranking": 2, "content": "回" * 2500, "time_created": "c2"}
-        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}, clear=True), \
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
                 patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
                 patch.object(forum.forum_vpn, "read", AsyncMock(side_effect=[
                     [hole], [hole], [hole], [floor],
@@ -402,3 +463,212 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(subs.items[0].tags, ["收藏tag"])
         self.assertEqual(holes.items[0].hole_id, 77)
         self.assertEqual((floors.items[0].floor_id, floors.items[0].truncated), (888, True))
+
+    async def _reply(self, *answers, remember=None):
+        request = live.ForumQuery(
+            source="forum", operation="reply", limit=1, hole_id=32, content="虚构回复", confirm=True,
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            forum_vpn.save_token(forum_vpn.token_file(root), {"access": "mock-access", "refresh": "mock-refresh"})
+            with patch.object(campus_gateway, "fetch", AsyncMock(side_effect=answers)) as fetch, \
+                    patch.object(forum_vpn, "remember_vpn", AsyncMock(side_effect=remember)):
+                result = await forum.read_from_browser(None, root, request)
+        self.assertEqual(fetch.await_count, len(answers))
+        return result
+
+    async def test_reply_without_a_clear_answer_is_unknown_and_never_resent(self):
+        def answer(status, body=""):
+            return AsyncMock(status=status, text=AsyncMock(return_value=body))
+
+        for lost in (TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502),
+                     answer(200, "<html>Bad gateway</html>"), answer(200, "null"), answer(200, '{"message": "ok"}')):
+            with self.subTest(lost=lost):
+                result = await self._reply(lost)
+                self.assertEqual((result.status, result.message), ("request_failed", forum_vpn.REPLY_UNKNOWN))
+
+    async def test_reply_that_was_clearly_refused_is_a_plain_failure(self):
+        refused = await self._reply(AsyncMock(status=403))
+        self.assertEqual(refused.status, "request_failed")
+        self.assertIn("403", refused.message)
+        expired = await self._reply(AsyncMock(status=401), TimeoutError())
+        self.assertEqual(expired.status, "request_failed")
+        self.assertNotIn("结果未知", expired.message)
+
+    async def test_published_reply_stays_ok_when_marker_or_cookie_save_fails(self):
+        body = json.dumps({"id": 888, "hole_id": 32, "content": "fixture", "time_created": "t"})
+        unlink = Path.unlink
+
+        def guarded(path, *args, **kwargs):
+            if path.name == "uis-manual-login-required":
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", guarded):
+            first = await self._reply(AsyncMock(status=201, text=AsyncMock(return_value=body)))
+        self.assertEqual((first.status, first.items[0].floor_id), ("ok", 888))
+
+        second = await self._reply(
+            AsyncMock(status=200, text=AsyncMock(return_value=body)),
+            remember=PermissionError("locked"),
+        )
+        self.assertEqual((second.status, second.items[0].floor_id), ("ok", 888))
+
+    async def test_divisions_lists_and_filters_visible_boards(self):
+        payload = [
+            {"id": 1, "division_id": 1, "name": "自由广场", "description": "综合讨论"},
+            {"id": 2, "name": "学业", "description": "选课与作业求助"},
+            {"id": True, "name": "非法布尔"},
+            {"id": 3, "name": "   ", "description": "空名"},
+        ]
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(return_value=payload)) as fetch:
+            all_boards = await fudan_forum_divisions()
+            filtered = await fudan_forum_divisions(keyword=" 作业 ")
+        self.assertEqual(fetch.await_args_list[0].args, ("/divisions", {}))
+        self.assertEqual([(d.division_id, d.name) for d in all_boards.divisions], [(1, "自由广场"), (2, "学业")])
+        self.assertEqual([(d.division_id, d.name) for d in filtered.divisions], [(2, "学业")])
+
+    async def test_post_requires_confirm_defaults_tag_and_deduplicates(self):
+        with patch.object(forum.forum_vpn, "read", AsyncMock()) as blocked_post:
+            blocked = await fudan_forum_post("首帖正文", confirm=False)
+        self.assertEqual(blocked.status, "invalid_input")
+        blocked_post.assert_not_called()
+
+        created = {
+            "id": 9001, "hole_id": 9001, "division_id": 2,
+            "time_created": "2026-12-28T20:00:00+08:00", "time_updated": "2026-12-28T20:00:00+08:00",
+            "tags": [{"id": 1, "name": "高数"}, {"id": 2, "name": "Ask"}],
+            "floors": {"first_floor": {"id": 50001, "hole_id": 9001, "content": "求助一道题"}},
+        }
+        with TemporaryDirectory() as directory, \
+                patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
+                patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                patch.object(forum.forum_vpn, "read", AsyncMock(side_effect=[
+                    dict(created, id=9000, hole_id=9000, division_id=1, tags=[{"id": 0, "name": "默认"}]),
+                    created,
+                ])) as post:
+            default_res = await fudan_forum_post(" 首帖正文 ", confirm=True)
+            tagged_res = await fudan_forum_post(" 求助一道题 ", tags=[" 高数 ", "Ask", "ask"], division_id=2, confirm=True)
+        self.assertEqual(post.await_args_list[0].args, ("/divisions/1/holes", {}))
+        self.assertEqual(post.await_args_list[0].kwargs, {
+            "data": {"content": "首帖正文", "tags": [{"name": "默认"}]}, "post": True,
+        })
+        self.assertEqual(post.await_args_list[1].args, ("/divisions/2/holes", {}))
+        self.assertEqual(post.await_args_list[1].kwargs, {
+            "data": {"content": "求助一道题", "tags": [{"name": "高数"}, {"name": "Ask"}]}, "post": True,
+        })
+        self.assertEqual((default_res.status, default_res.items[0].hole_id, default_res.items[0].tags), ("ok", 9000, ["默认"]))
+        self.assertEqual(
+            (tagged_res.status, tagged_res.items[0].hole_id, tagged_res.items[0].floor_id,
+             tagged_res.items[0].division_id, tagged_res.items[0].tags),
+            ("ok", 9001, 50001, 2, ["高数", "Ask"]),
+        )
+
+    async def test_post_rejects_invalid_content_or_tags_before_network(self):
+        with patch.object(forum.forum_vpn, "read", AsyncMock()) as post:
+            for args in (
+                {"content": "   ", "confirm": True},
+                {"content": "bad\0text", "confirm": True},
+                {"content": "a" * 10001, "confirm": True},
+                {"content": "ok", "tags": ["   "], "confirm": True},
+                {"content": "ok", "tags": ["line1\nline2"], "confirm": True},
+                {"content": "ok", "tags": ["超" * 21], "confirm": True},
+                {"content": "ok", "tags": [f"t{i}" for i in range(11)], "confirm": True},
+            ):
+                with self.subTest(args=args):
+                    res = await fudan_forum_post(**args)
+                    self.assertEqual(res.status, "invalid_input")
+            post.assert_not_awaited()
+
+    async def test_post_invalidates_tag_cache_only_when_new_tag_submitted(self):
+        created = {
+            "id": 9002, "division_id": 1, "tags": [{"name": "高数"}],
+            "floors": {"first_floor": {"id": 50002, "content": "正文"}},
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "forum" / forum.TAGS_CACHE
+            forum._write_cache_list(root, forum.TAGS_CACHE, "tags", [{"id": 1, "name": "高数"}])
+            with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                    patch.object(forum.browser, "state_dir", return_value=root), \
+                    patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                    patch.object(forum.forum_vpn, "read", AsyncMock(return_value=created)):
+                await fudan_forum_post("正文", tags=["高数"], confirm=True)
+                self.assertTrue(cache.is_file())
+                await fudan_forum_post("正文", tags=["全新标签"], confirm=True)
+                self.assertFalse(cache.exists())
+
+    async def test_post_relay_failure_is_unknown(self):
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(side_effect=OSError("closed"))) as relay:
+            res = await fudan_forum_post("正文", tags=["测试"], confirm=True)
+        self.assertTrue(relay.await_args.kwargs["require_reply"])
+        self.assertEqual((res.status, res.message), ("request_failed", forum_vpn.POST_UNKNOWN))
+
+    async def _post(self, *answers, remember=None):
+        request = live.ForumQuery(
+            source="forum", operation="post", limit=1, division_id=1,
+            content="虚构新帖", tags=["测试"], confirm=True,
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            forum_vpn.save_token(forum_vpn.token_file(root), {"access": "mock-access", "refresh": "mock-refresh"})
+            with patch.object(campus_gateway, "fetch", AsyncMock(side_effect=answers)) as fetch, \
+                    patch.object(forum_vpn, "remember_vpn", AsyncMock(side_effect=remember)):
+                result = await forum.read_from_browser(None, root, request)
+        self.assertEqual(fetch.await_count, len(answers))
+        return result
+
+    async def test_post_without_a_clear_answer_is_unknown_and_never_resent(self):
+        def answer(status, body=""):
+            return AsyncMock(status=status, text=AsyncMock(return_value=body))
+
+        for lost in (
+            TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502),
+            answer(201, "<html>Bad gateway</html>"), answer(201, "null"),
+            answer(201, '{"message": "ok"}'), answer(201, '{"id": true}'), answer(201, '{"id": 0}'),
+        ):
+            with self.subTest(lost=lost):
+                result = await self._post(lost)
+                self.assertEqual((result.status, result.message), ("request_failed", forum_vpn.POST_UNKNOWN))
+
+    async def test_post_clear_refusal_surfaces_reason_without_claiming_unknown(self):
+        bad_tag = AsyncMock(
+            status=400,
+            text=AsyncMock(return_value=json.dumps({"code": 400, "message": "标签长度不能超过 10 个字符"})),
+        )
+        refused = await self._post(bad_tag)
+        self.assertEqual(refused.status, "request_failed")
+        self.assertIn("400", refused.message)
+        self.assertIn("标签长度不能超过 10 个字符", refused.message)
+        self.assertNotIn("结果未知", refused.message)
+
+        expired = await self._post(AsyncMock(status=401), TimeoutError())
+        self.assertEqual(expired.status, "request_failed")
+        self.assertNotIn("结果未知", expired.message)
+
+    async def test_published_post_stays_ok_when_marker_or_cookie_save_fails(self):
+        body = json.dumps({
+            "id": 9003, "division_id": 1, "tags": [{"name": "测试"}],
+            "floors": {"first_floor": {"id": 50003, "content": "虚构新帖"}},
+            "time_created": "t",
+        })
+        unlink = Path.unlink
+
+        def guarded(path, *args, **kwargs):
+            if path.name == "uis-manual-login-required":
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", guarded):
+            first = await self._post(AsyncMock(status=201, text=AsyncMock(return_value=body)))
+        self.assertEqual((first.status, first.items[0].hole_id, first.items[0].floor_id), ("ok", 9003, 50003))
+
+        second = await self._post(
+            AsyncMock(status=201, text=AsyncMock(return_value=body)),
+            remember=PermissionError("locked"),
+        )
+        self.assertEqual((second.status, second.items[0].hole_id), ("ok", 9003))

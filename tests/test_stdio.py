@@ -48,11 +48,13 @@ TOOLS = {
     "fudan_classroom_availability": {"day": "2042-09-08", "building": "三教", "start_period": 1},
     "fudan_forum_latest": {},
     "fudan_forum_search": {"keyword": "虚构关键词"},
+    "fudan_forum_divisions": {},
     "fudan_forum_thread": {"hole_id": 123},
     "fudan_forum_messages": {},
     "fudan_forum_my": {},
     "fudan_forum_course_reviews": {"keyword": "高等数学"},
     "fudan_forum_reply": {"hole_id": 123, "content": "虚构回复", "confirm": False},
+    "fudan_forum_post": {"content": "虚构新帖", "confirm": False},
     "fudan_library_seats": {"day": "2042-09-08"},
     "fudan_library_book_seat": {
         "day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00",
@@ -81,7 +83,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
              {"fudan_classroom_availability", "fudan_library_seats", "fudan_library_occupancy",
               "fudan_canteen_crowd", "fudan_dorm_electricity", "fudan_bus_schedule",
               "fudan_ehall_apps", "fudan_venue_availability", "fudan_venue_my_bookings",
-              "fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread",
+              "fudan_forum_latest", "fudan_forum_search", "fudan_forum_divisions", "fudan_forum_thread",
               "fudan_forum_messages", "fudan_forum_my", "fudan_forum_course_reviews",
               "fudan_venue_grab_status"}),
             (["--module", "mail"], {"fudan_student_inbox", "fudan_student_mail_read"}),
@@ -113,6 +115,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("fudan_student_mail_read", tools)
                 self.assertNotIn("fudan_student_mail_send", tools)
                 self.assertNotIn("fudan_library_book_seat", tools)
+                self.assertNotIn("fudan_forum_post", tools)
                 self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools.values()))
 
     async def test_library_any_seat_tool_contract(self):
@@ -185,6 +188,7 @@ from fdu_mcp.__main__ import main
                     for tool in listed.tools:
                         booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
                                                 "fudan_venue_cancel", "fudan_forum_reply",
+                                                "fudan_forum_post",
                                                 "fudan_venue_grab_schedule",
                                                 "fudan_venue_grab_cancel"}
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)
