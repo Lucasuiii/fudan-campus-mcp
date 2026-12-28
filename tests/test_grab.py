@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -257,6 +258,163 @@ class GrabScheduleTest(unittest.TestCase):
                     self.assertEqual(grab.main(["--task", task.id]), 0)
                 clock.assert_not_called()
                 self.assertEqual(grab.overview(task.id).tasks[0].status, status)
+
+    def _events(self, task_id: str) -> list[str]:
+        with contextlib.closing(sqlite3.connect(grab.root_dir() / "tasks.sqlite3")) as db:
+            return [row[0] for row in db.execute(
+                "SELECT state FROM events WHERE id=? ORDER BY rowid", (task_id,))]
+
+    def _claimed_prep(self, slot=None, slot_text="", courts=None):
+        moment = grab.now()
+        fire_ts = moment.timestamp()
+        task = grab.Task(id="g-dead", day=moment.date().isoformat(), venue_name="测试场馆",
+                         resolved_venue="测试场馆", phone="13800138000", times=["19:00-20:00"],
+                         status="scheduled", fire_at=grab._stamp(moment))
+        grab.save_tasks([task])
+        claimed = grab.claim_tasks({task.id})[0]
+        target = venue.Venue(id="1", name="测试场馆")
+        return grab._Prepared(claimed, target, courts or [], slot, slot_text, fire_ts), fire_ts
+
+    def _make_slot(self, day: str):
+        start = datetime.fromisoformat(f"{day}T19:00:00+08:00")
+        end = datetime.fromisoformat(f"{day}T20:00:00+08:00")
+        return venue.Slot(id="10", label="19:00-20:00", starts_at=start, ends_at=end,
+                          free_count=1, total=1, bookable=True, free_courts=["1号"])
+
+    def test_run_prepared_without_slot_after_deadline_fails_cleanly(self):
+        prep, fire_ts = self._claimed_prep(slot=None)
+        with (patch.object(grab.time, "time", return_value=fire_ts + grab.SOLD_OUT_SECONDS + 1),
+              patch.object(grab, "_wait_for", new_callable=AsyncMock) as wait_for,
+              patch.object(grab, "_attempt", new_callable=AsyncMock) as attempt):
+            result = asyncio.run(grab._run_prepared(object(), prep, 0.0, 0.0, 0.0))
+        wait_for.assert_awaited_once()
+        attempt.assert_not_awaited()
+        self.assertEqual(result.status, "failed")
+        self.assertIn("尝试 0 次", result.reason)
+        self.assertIn("已过重试窗口", result.reason)
+        self.assertNotIn("preparing", self._events(prep.task.id))
+
+    def test_run_prepared_first_shot_stops_when_wait_passes_deadline(self):
+        for stage in ("wait_for", "pace_post"):
+            with self.subTest(stage=stage):
+                prep, fire_ts = self._claimed_prep()
+                prep.slot = self._make_slot(prep.task.day)
+                prep.slot_text = "19:00-20:00"
+                prep.courts = [venue.Court(id="101", name="1号")]
+                now_box = [fire_ts + grab.SOLD_OUT_SECONDS + 1 if stage == "wait_for" else fire_ts]
+
+                async def fake_pace(*_args, **_kwargs):
+                    if stage == "pace_post":
+                        now_box[0] = fire_ts + grab.SOLD_OUT_SECONDS + 1
+
+                with (patch.object(grab.time, "time", side_effect=lambda: now_box[0]),
+                      patch.object(grab, "_wait_for", new_callable=AsyncMock),
+                      patch.object(grab, "_pace_post", new_callable=AsyncMock, side_effect=fake_pace) as pace,
+                      patch.object(grab, "_fast_book", new_callable=AsyncMock) as fast_book,
+                      patch.object(grab, "update_task", wraps=grab.update_task) as spy_update):
+                    result = asyncio.run(grab._run_prepared(object(), prep, 0.0, 0.0, 0.0))
+                if stage == "wait_for":
+                    pace.assert_not_awaited()
+                fast_book.assert_not_awaited()
+                preparing_calls = [c for c in spy_update.call_args_list if c.kwargs.get("status") == "preparing"]
+                self.assertEqual(preparing_calls, [])
+                self.assertEqual(result.status, "failed")
+                self.assertIn("未提交", result.reason)
+                self.assertNotIn("preparing", self._events(prep.task.id))
+
+    def test_run_prepared_retry_wait_stops_when_deadline_exceeded(self):
+        prep, fire_ts = self._claimed_prep(slot=None)
+        now_box = [fire_ts + 0.1]
+
+        async def fake_sleep(_seconds):
+            now_box[0] = fire_ts + grab.SOLD_OUT_SECONDS + 0.1
+
+        with (patch.object(grab.time, "time", side_effect=lambda: now_box[0]),
+              patch.object(grab.asyncio, "sleep", side_effect=fake_sleep),
+              patch.object(grab, "_wait_for", new_callable=AsyncMock),
+              patch.object(grab, "_attempt", new_callable=AsyncMock) as attempt):
+            result = asyncio.run(grab._run_prepared(object(), prep, 0.0, 0.0, 0.0))
+        attempt.assert_not_awaited()
+        self.assertEqual(result.status, "failed")
+        self.assertIn("尝试 0 次", result.reason)
+        self.assertNotIn("preparing", self._events(prep.task.id))
+
+    def test_run_prepared_retry_breaks_without_sleeping_when_backoff_exceeds_deadline(self):
+        prep, fire_ts = self._claimed_prep(slot=None)
+        now_box = [fire_ts + 0.5]
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+            now_box[0] += seconds
+
+        async def congested_attempt(*_args, **_kwargs):
+            now_box[0] = fire_ts + 1.0
+            return "rejected", "操作太频繁，请稍后再试", ""
+
+        with (patch.object(grab, "RETRY_SCHEDULE", (0.5, 11.0)),
+              patch.object(grab, "CONGESTION_BACKOFF", 5.0),
+              patch.object(grab, "SOLD_OUT_SECONDS", 15),
+              patch.object(grab.time, "time", side_effect=lambda: now_box[0]),
+              patch.object(grab.asyncio, "sleep", side_effect=fake_sleep),
+              patch.object(grab, "_wait_for", new_callable=AsyncMock),
+              patch.object(grab, "_attempt", new_callable=AsyncMock, side_effect=congested_attempt) as attempt):
+            result = asyncio.run(grab._run_prepared(object(), prep, 0.0, 0.0, 0.0))
+        attempt.assert_awaited_once()
+        self.assertEqual(slept, [])
+        self.assertEqual(result.status, "failed")
+        self.assertIn("尝试 1 次", result.reason)
+
+    def test_attempt_stops_before_preparing_and_submit_when_deadline_exceeded(self):
+        for stage in ("pace_post", "before_submit"):
+            with self.subTest(stage=stage):
+                prep, fire_ts = self._claimed_prep(slot=None)
+                slot = self._make_slot(prep.task.day)
+                courts = [venue.Court(id="101", name="1号")]
+                now_box = [fire_ts + 0.5]
+                posted = []
+
+                async def fake_calendar(*_args, **_kwargs):
+                    return courts, [slot]
+
+                async def fake_pace(*_args, **_kwargs):
+                    if stage == "pace_post":
+                        now_box[0] = fire_ts + grab.SOLD_OUT_SECONDS + 0.1
+
+                async def fake_book(_page, target_venue, chosen, _day, _phone, *, before_submit=None):
+                    if stage == "before_submit":
+                        now_box[0] = fire_ts + grab.SOLD_OUT_SECONDS + 0.1
+                    if before_submit is not None:
+                        before_submit()
+                    posted.append(chosen.id)
+                    return venue.Result(status="ok", message="booked", booked=True, venue=target_venue, slot=chosen)
+
+                with (patch.object(grab.time, "time", side_effect=lambda: now_box[0]),
+                      patch.object(grab, "_wait_for", new_callable=AsyncMock),
+                      patch.object(grab.venue, "calendar", side_effect=fake_calendar),
+                      patch.object(grab, "_pace_post", side_effect=fake_pace),
+                      patch.object(grab.venue, "book", side_effect=fake_book),
+                      patch.object(grab, "update_task", wraps=grab.update_task) as spy_update):
+                    result = asyncio.run(grab._run_prepared(object(), prep, 0.0, 0.0, 0.0))
+                self.assertEqual(posted, [])
+                preparing_calls = [c for c in spy_update.call_args_list if c.kwargs.get("status") == "preparing"]
+                self.assertEqual(preparing_calls, [])
+                self.assertEqual(result.status, "failed")
+                self.assertIn("尝试 0 次", result.reason)
+                self.assertNotIn("preparing", self._events(prep.task.id))
+
+    def test_update_task_preparing_not_duplicated(self):
+        task = self._seed_due_task()
+        grab.claim_tasks({task.id})
+        first = grab.update_task(task.id, status="preparing", reason="正在提交首发预约")
+        with patch.object(grab, "save_tasks", wraps=grab.save_tasks) as spy_save:
+            same = grab.update_task(task.id, status="preparing", reason="正在提交首发预约")
+        self.assertEqual(same, first)
+        spy_save.assert_not_called()
+        grab.update_task(task.id, status="preparing", reason="正在提交预约")
+        events = self._events(task.id)
+        self.assertEqual(events.count("preparing"), 1)
+        self.assertEqual(events, ["scheduled", "running", "preparing"])
 
 
 if __name__ == "__main__":

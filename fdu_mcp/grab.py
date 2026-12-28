@@ -235,7 +235,10 @@ def update_task(task_id: str, **changes) -> Task | None:
                 continue
             if task.status not in {"running", "preparing"}:
                 return None
-            tasks[index] = task.model_copy(update={**changes, "updated_at": _stamp(now())})
+            updated = task.model_copy(update=changes)
+            if updated == task:
+                return task
+            tasks[index] = updated.model_copy(update={"updated_at": _stamp(now())})
             save_tasks(tasks)
             return tasks[index]
     return None
@@ -766,8 +769,30 @@ async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
     return "rejected", message, ""
 
 
-async def _attempt(page, target_venue, day: str, times: list[str], phone: str, dry: bool = False):
+class _TaskClosed(Exception):
+    pass
+
+
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _definitive_unsent(error: BaseException) -> bool:
+    return (
+        isinstance(error, venue.ruishu.PreSendError)
+        or (isinstance(error, venue.RequestRejected) and error.status_code == 412)
+    )
+
+
+async def _attempt(page, target_venue, day: str, times: list[str], phone: str, dry: bool = False,
+                   *, task_id: str | None = None, deadline: float | None = None,
+                   offset: float = 0.0):
+    def check_deadline() -> None:
+        if deadline is not None and (time.time() + offset) >= deadline:
+            raise _DeadlineExceeded()
+
     _before_submit()
+    check_deadline()
     _, slots = await venue.calendar(page, target_venue.id, day)
     index = {(slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")): slot
              for slot in slots}
@@ -784,8 +809,26 @@ async def _attempt(page, target_venue, day: str, times: list[str], phone: str, d
         if dry:
             return ("dry_ok",
                     f"{text} 有 {slot.free_count}/{slot.total} 片空位，dry-run 未提交", text)
+        check_deadline()
         await _pace_post()
-        result = await venue.book(page, target_venue, slot, day, phone, before_submit=_before_submit)
+        check_deadline()
+
+        def before_submit():
+            _before_submit()
+            check_deadline()
+            if task_id is not None and not update_task(task_id, status="preparing", reason="正在提交预约"):
+                raise _TaskClosed()
+
+        try:
+            result = await venue.book(page, target_venue, slot, day, phone, before_submit=before_submit)
+        except (venue.RateLimited, _TaskClosed, _DeadlineExceeded):
+            raise
+        except SourceError as error:
+            if error.status == "login_required" or _definitive_unsent(error):
+                raise
+            return "booking_unknown", str(error), text
+        except Exception as error:
+            return "booking_unknown", f"{type(error).__name__}: {error}", text
         return result.status, result.message, text
     return "full", "；".join(seen) or "目标时段都不在可约列表里", ""
 
@@ -833,6 +876,9 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
     task, target_venue = prep.task, prep.target_venue
     courts, slot, slot_text, fire_ts = prep.courts, prep.slot, prep.slot_text, prep.fire_ts
 
+    deadline = fire_ts + SOLD_OUT_SECONDS
+    status, message = "unavailable", "已过重试窗口，未提交"
+
     # ---- 首发：单次 POST，落在放号后 ARRIVE_MS 左右
     if slot is not None:
         await _wait_for(fire_ts - lead, offset)
@@ -843,10 +889,21 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
                 reason=(f"dry-run 命中：{slot_text}（网络 rtt {lead_rtt * 1000:.0f}ms，"
                         f"发出 {sent - fire_ts:+.3f}s，预计落地 "
                         f"{sent - fire_ts + lead_rtt / 2:+.3f}s）")) or task
+        if sent >= deadline:
+            return update_task(task.id, status="failed",
+                               reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
         try:
             await _pace_post(FIRST_GAP)
+            if (time.time() + offset) >= deadline:
+                return update_task(task.id, status="failed",
+                                   reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
+            if not update_task(task.id, status="preparing", reason="正在提交首发预约"):
+                return next((item for item in load_tasks() if item.id == task.id), task)
             post_started = time.time()
             sent = time.time() + offset
+            if sent >= deadline:
+                return update_task(task.id, status="failed",
+                                   reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
             status, message, hit = await _fast_book(page, target_venue, task.day,
                                                     slot, courts, task.phone)
             post_rtt = time.time() - post_started
@@ -854,6 +911,12 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
             _mark_rate_limited()
             return update_task(task.id, status="failed", reason=str(error)) or task
         except Exception as error:
+            if isinstance(error, SourceError) and error.status == "login_required":
+                return update_task(task.id, status="failed",
+                                   reason=f"登录态失效，需要人工 login --venue。（{error}）") or task
+            if not _definitive_unsent(error):
+                LOG.warning("%s 首发异常（%s），转为核对预约记录", task.id, type(error).__name__)
+                return await _resolve_unknown(page, task, target_venue, slot_text)
             post_rtt = 0.0
             status, message, hit = "request_failed", f"{type(error).__name__}: {error}", slot_text
         landed = sent - fire_ts + lead_rtt / 2
@@ -877,24 +940,36 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
     else:
         await _wait_for(fire_ts, offset)
 
-    deadline = fire_ts + SOLD_OUT_SECONDS
     same_error, last_error = 0, None
     number = 0
     extra_delay = 0.0
 
     for scheduled in RETRY_SCHEDULE:
         target_at = fire_ts + scheduled + extra_delay
-        while (time.time() + offset) < target_at:
-            left = target_at - (time.time() + offset)
+        now_ts = time.time() + offset
+        if target_at >= deadline or now_ts >= deadline:
+            break
+        while now_ts < target_at:
+            left = target_at - now_ts
             await asyncio.sleep(min(0.2, max(0.01, left)))
-        if (time.time() + offset) >= deadline:
+            now_ts = time.time() + offset
+            if now_ts >= deadline:
+                break
+        if now_ts >= deadline:
             break
 
         number += 1
-        started = time.time() + offset
+        started = now_ts
         try:
             status, message, hit = await _attempt(page, target_venue, task.day,
-                                                  task.times, task.phone, dry)
+                                                  task.times, task.phone, dry,
+                                                  task_id=task.id, deadline=deadline,
+                                                  offset=offset)
+        except _DeadlineExceeded:
+            number -= 1
+            break
+        except _TaskClosed:
+            return next((item for item in load_tasks() if item.id == task.id), task)
         except venue.RateLimited as error:
             _mark_rate_limited()
             return update_task(task.id, status="failed", reason=str(error)) or task
@@ -1062,7 +1137,7 @@ async def _dispatch(page, tasks, venues, offset, dry, lead_rtt, calendars=None):
     lead = min(_lead_seconds(lead_rtt), MAX_LEAD_MS / 1000)
     LOG.info("首发提前量 %.3fs，%d 个任务同时连发", lead, len(preps))
     finished = {item.id for item in load_tasks()
-                if item.status in {"booked", "failed", "dry_ok", "cancelled", "unknown"}}
+                if item.status in {"booked", "failed", "dry_ok", "cancelled", "unknown", "interrupted", "expired"}}
     preps = [prep for prep in preps if prep.task.id not in finished]
     if not preps:
         return
@@ -1071,9 +1146,14 @@ async def _dispatch(page, tasks, venues, offset, dry, lead_rtt, calendars=None):
         return_exceptions=True)
     for prep, result in zip(preps, results):
         if isinstance(result, BaseException):
-            LOG.error("任务 %s 执行失败：%s", prep.task.id, result)
-            update_task(prep.task.id, status="failed",
-                        reason=f"{type(result).__name__}: {result}")
+            LOG.error("任务 %s 执行失败：%s", prep.task.id, type(result).__name__)
+            current = next((item for item in load_tasks() if item.id == prep.task.id), None)
+            if current is not None and current.status == "preparing":
+                update_task(prep.task.id, status="interrupted",
+                            reason="执行中断，请核对学校订单，未重试。")
+            else:
+                update_task(prep.task.id, status="failed",
+                            reason=f"{type(result).__name__}: {result}")
 
 
 def due_tasks(lead: float = SCAN_EARLY_SECONDS, late: float = SCAN_LATE_SECONDS, *, at=None) -> list[Task]:

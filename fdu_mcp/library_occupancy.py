@@ -5,7 +5,7 @@ from datetime import datetime
 import httpx
 from pydantic import BaseModel
 
-from . import parsers as p
+from . import http_session, parsers as p
 
 OCCUPANCY_URL = "https://mlibrary.fudan.edu.cn/api/common/h5/getspaceseat"
 
@@ -62,7 +62,8 @@ async def query(keyword: str | None = None) -> Result:
     if keyword is not None and not keyword.strip():
         return Result(status="invalid_input", message="请提供非空的馆区关键词。")
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=12.0, follow_redirects=False) as client:
+        async with http_session.direct_client(scope="library-occupancy", timeout=12.0,
+                                              follow_redirects=False) as client:
             resp = await client.post(OCCUPANCY_URL)
         if resp.status_code >= 400:
             return Result(status="request_failed", message=f"图书馆人数接口返回 HTTP {resp.status_code}。")

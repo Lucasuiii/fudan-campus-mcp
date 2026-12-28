@@ -48,6 +48,25 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(browser._take_win_cookies(self.root), [persistent])
         self.assertFalse(self.snapshot.exists())
 
+    def test_windows_uses_edge_only_when_chrome_is_missing(self):
+        def channel():
+            options = browser._launch_options(self.root, manual=True, extra_args=(), user_agent=None)
+            self.assertIn("--disable-sync", options["args"])
+            return options["channel"]
+
+        chrome = self.root / "Program Files/Google/Chrome/Application/chrome.exe"
+        chrome.parent.mkdir(parents=True)
+        # The second one is what a server started by an MCP client may get.
+        for environment in ({"PROGRAMFILES": str(self.root / "Program Files")}, {"HOMEDRIVE": str(self.root)}):
+            with (self.subTest(environment=list(environment)), patch.object(browser.sys, "platform", "win32"),
+                  patch.dict(browser.os.environ, environment, clear=True)):
+                self.assertEqual(channel(), "msedge")
+                chrome.touch()
+                self.assertEqual(channel(), "chrome")
+                chrome.unlink()
+        with patch.object(browser.sys, "platform", "darwin"):
+            self.assertEqual(channel(), "chrome")
+
     async def test_browser_preserves_proxy_and_prefers_current_chrome_cookies(self):
         current = cookie("current", value="new")
         stale = cookie("current", value="old")
@@ -106,8 +125,8 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_pooled_launch_releases_profile_first(self):
         (self.root / "chromium").mkdir()
-        pooled = SimpleNamespace(close=AsyncMock(), set_extra_http_headers=AsyncMock())
-        fresh = SimpleNamespace(close=AsyncMock(), set_extra_http_headers=AsyncMock())
+        pooled = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock(return_value=[]), set_extra_http_headers=AsyncMock())
+        fresh = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock(return_value=[]), set_extra_http_headers=AsyncMock())
         launch = AsyncMock(side_effect=[pooled, fresh])
         playwright = AsyncMock()
         playwright.__aenter__.return_value = SimpleNamespace(

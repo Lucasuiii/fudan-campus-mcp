@@ -7,10 +7,10 @@ from datetime import date as CalendarDate, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from pydantic import BaseModel
 
-from . import browser, credentials, live, parsers as p
+from . import browser, credentials, http_session, live, parsers as p
 
 ORIGIN = "https://jwc.fudan.edu.cn"
 INDEX = ORIGIN + "/gzdt/"
@@ -20,6 +20,7 @@ ARTICLE_PATH = re.compile(r"/[a-f0-9]{2}/[a-f0-9]{2}/c[0-9]+a[0-9]+/page\.(?:htm
 FILE_PATH = re.compile(r"/_upload/article/files/[^?]+\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|wps)\Z", re.I)
 LOGIN_ATTEMPT = "notices-login.pending"
 BODY_LIMIT = 20000
+LIST_CLASSES = re.compile(r"(?:^|\s)(?:wp_article_list_table|next)(?:\s|$)")
 
 
 class Notice(BaseModel):
@@ -71,13 +72,16 @@ def public_url(href):
 
 
 def parse_page(body):
-    soup = BeautifulSoup(body, "html.parser")
+    soup = BeautifulSoup(body, "html.parser", parse_only=SoupStrainer(class_=LIST_CLASSES))
     table = soup.select_one(".wp_article_list_table")
     if table is None:
         raise p.changed("教务处网站未返回预期的通知列表。")
     notices = []
-    for cell in table.select("td.ti"):
-        link = cell.parent.select_one("a[href]")
+    cells = table.find_all("td", class_="ti")
+    if not cells:
+        raise p.changed("教务处通知列表中缺少发布日期字段。")
+    for cell in cells:
+        link = cell.parent.find("a", href=True)
         title = p.text(link)
         if not title:
             raise p.changed("教务处通知缺少标题。")
@@ -91,8 +95,6 @@ def parse_page(body):
         except ValueError:
             raise p.changed("教务处通知的发布日期格式已变化。") from None
         notices.append(Notice(date=posted, title=title, url=url))
-    if not table.select_one("td.ti"):
-        raise p.changed("教务处通知列表中缺少发布日期字段。")
     next_link = soup.select_one("a.next[href]")
     next_url = public_url(next_link["href"]) if next_link else None
     if next_url and (not LIST_PATH.fullmatch(urlsplit(next_url).path) or urlsplit(next_url).query):
@@ -148,7 +150,7 @@ def article_login_required():
 
 
 async def public_article(url):
-    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+    async with http_session.direct_client(scope="notices", timeout=8, follow_redirects=False) as client:
         for _ in range(3):
             response = await client.get(url)
             if response.is_redirect:
@@ -247,7 +249,7 @@ async def query(keyword=None, since=None, limit=10, pages=2):
     visited = set()
     matched = {}
     try:
-        async with asyncio.timeout(25), httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+        async with asyncio.timeout(25), http_session.direct_client(scope="notices", timeout=8, follow_redirects=False) as client:
             for _ in range(pages):
                 if url is None:
                     break
@@ -255,7 +257,7 @@ async def query(keyword=None, since=None, limit=10, pages=2):
                     raise p.changed("教务处通知分页出现循环。")
                 response = await client.get(url)
                 response.raise_for_status()
-                rows, url = parse_page(response.text)
+                rows, url = await asyncio.to_thread(parse_page, response.text)
                 visited.add(str(response.url))
                 for item in rows:
                     if (since_day is None or item.date >= since_day) and all(

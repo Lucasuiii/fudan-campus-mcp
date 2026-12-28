@@ -1,5 +1,8 @@
 """Read the school's live canteen counts."""
 import asyncio
+import json
+import sys
+import time
 import re
 from contextlib import suppress
 from datetime import datetime
@@ -15,6 +18,7 @@ ATTEMPT = "canteen-login.pending"
 CAMPUSES = ("邯郸", "枫林", "江湾", "张江")
 ARRAY = re.compile(r"""\[(?:[^\[\]'"]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\]""", re.S)
 CLOSED = re.compile(r"(?:仅|只)(?:在|于)?[^。]{0,100}(?:开放|提供|显示|更新)")
+SESSION = "canteen-session.json"
 
 
 class Canteen(BaseModel):
@@ -83,6 +87,43 @@ def present(html, campus):
                   available=available, fetched_at=datetime.now(p.TZ))
 
 
+def _session_cookies(values, now):
+    if not isinstance(values, list):
+        return []
+    cookies = []
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        domain = item.get("domain")
+        expires = item.get("expires", -1)
+        if (
+            isinstance(domain, str)
+            and domain.lstrip(".").lower() == "my.fudan.edu.cn"
+            and type(expires) in (int, float)
+            and (expires == -1 or expires > now)
+        ):
+            cookies.append(item)
+    return cookies
+
+
+async def remember(context, root):
+    from .forum_vpn import save_private_json
+    with suppress(OSError, browser.BrowserError, AttributeError, TypeError, KeyError, ValueError):
+        if hasattr(context, "cookies"):
+            values = await context.cookies(URL)
+        else:
+            values = (await context.request.storage_state())["cookies"]
+        now = time.time()
+        cookies = _session_cookies(values, now)
+        if not cookies:
+            return
+        payload = {"cookies": cookies, "time": now}
+        with suppress(FileNotFoundError):
+            profile = (root / "chromium").stat()
+            payload["profile"] = [profile.st_dev, profile.st_ino]
+        save_private_json(root / SESSION, payload)
+
+
 async def save_from_browser(context, root):
     for page in reversed(context.pages):
         if urlsplit(page.url)._replace(query="", fragment="").geturl() != URL:
@@ -91,6 +132,7 @@ async def save_from_browser(context, root):
         if urlsplit(page.url)._replace(query="", fragment="").geturl() != URL:
             continue
         result = present(html, None)
+        await remember(context, root)
         credentials.reset_attempt(root, attempt_file=ATTEMPT)
         return result
     raise login_required()
@@ -115,9 +157,11 @@ async def read(context, root, operation, *, api_only=False):
                     if failed.status == "structure_changed":
                         raise campus_session.BrowserNeeded() from None
                     raise
+                await remember(context, root)
                 credentials.reset_attempt(root, attempt_file=ATTEMPT)
                 return result
         else:
+            await remember(context, root)
             credentials.reset_attempt(root, attempt_file=ATTEMPT)
             return result
         enrollment = await asyncio.to_thread(canteen_uis.enrolled_credentials, root)
@@ -148,6 +192,7 @@ async def read(context, root, operation, *, api_only=False):
                 if urlsplit(page.url).netloc == "my.fudan.edu.cn":
                     with suppress(p.SourceError):
                         result = present(await page.content(), operation.campus)
+                        await remember(context, root)
                         credentials.reset_attempt(root, attempt_file=ATTEMPT)
                         return result
             await asyncio.sleep(0.35)
@@ -155,7 +200,10 @@ async def read(context, root, operation, *, api_only=False):
             raise login_required()
         raise p.changed("食堂页面未返回可识别的数据。")
     except p.SourceError as error:
-        return Result(status=error.status, message=str(error))
+        message = str(error)
+        if error.status == "login_required" and (browser.state_dir() / ATTEMPT).exists():
+            message = "食堂 UIS 上次认证未完成，已停止重复提交。请在专用浏览器运行 login --canteen 完成增强认证并输入 canteen 验证。"
+        return Result(status=error.status, message=message)
     except (browser.BrowserError, OSError, ValueError, TimeoutError):
         return Result(status="request_failed", message="食堂人数查询连接失败或超时。")
     finally:
@@ -172,8 +220,45 @@ async def query(operation):
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise login_required()
+            snapshot = root / SESSION
+            if snapshot.is_file() and not snapshot.is_symlink():
+                from . import http_session
+                with suppress(OSError, ValueError, KeyError, TypeError, browser.BrowserError, p.SourceError):
+                    if sys.platform == "win32" or not (snapshot.lstat().st_mode & 0o077):
+                        profile = (root / "chromium").stat()
+                        saved = json.loads(snapshot.read_text(encoding="utf8"))
+                        now = time.time()
+                        saved_time = saved.get("time") if isinstance(saved, dict) else None
+                        cookies = _session_cookies(saved.get("cookies") if isinstance(saved, dict) else None, now)
+                        if (
+                            not isinstance(saved, dict)
+                            or type(saved_time) not in (int, float)
+                            or not (0 <= now - saved_time < 86400)
+                            or saved.get("profile") != [profile.st_dev, profile.st_ino]
+                            or not cookies
+                        ):
+                            snapshot.unlink(missing_ok=True)
+                        else:
+                            api = await http_session.new_context(
+                                storage_state={"cookies": cookies, "origins": []},
+                                scope=("campus", root),
+                            )
+                            try:
+                                from types import SimpleNamespace
+                                result = present(await browser.get_body(SimpleNamespace(request=api), URL, URL), operation.campus)
+                                credentials.reset_attempt(root, attempt_file=ATTEMPT)
+                                return result
+                            except p.SourceError as error:
+                                if error.status == "login_required":
+                                    snapshot.unlink(missing_ok=True)
+                                raise
+                            finally:
+                                await api.dispose()
             return await campus_session.read(root, operation, read, start_direct=True)
     except p.SourceError as error:
-        return Result(status=error.status, message=str(error))
+        message = str(error)
+        if error.status == "login_required" and (browser.state_dir() / ATTEMPT).exists():
+            message = "食堂 UIS 上次认证未完成，已停止重复提交。请在专用浏览器运行 login --canteen 完成增强认证并输入 canteen 验证。"
+        return Result(status=error.status, message=message)
     except (browser.BrowserError, OSError, ValueError, TimeoutError):
         return Result(status="request_failed", message="食堂人数查询连接失败或超时。")

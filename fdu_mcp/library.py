@@ -5,7 +5,7 @@ import re
 import stat
 import tempfile
 from contextlib import suppress
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -28,8 +28,10 @@ LOGIN_ATTEMPT = "library-login.pending"
 LIST_PATH = "/reserve/index/list"
 DATE_PATH = "/api/Seat/date"
 SEAT_PATH = "/api/Seat/seat"
+MY_SEAT_PATH = "/api/Member/seat"
 AREA_CACHE_TTL = 60
 AREA_CACHE_LIMIT = 16
+PRECHECK_SECONDS = 2.0
 
 
 class Area(BaseModel):
@@ -40,12 +42,27 @@ class Area(BaseModel):
 
 
 _area_cache: dict[tuple[Path, bytes, str], tuple[float, dict[str, Area]]] = {}
+# A hint may skip an optional negative check, never the official booking checks.
+_recent_open_slot = None
 
 
 class Slot(BaseModel):
     starts_at: datetime
     ends_at: datetime
     bookable: bool
+
+
+class Appointment(BaseModel):
+    id: str
+    location: str
+    seat: str
+    day: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    status: str
+    status_code: str | None = None
+    can_cancel: bool = False
+    created_at: str | None = None
 
 
 class Result(BaseModel):
@@ -60,6 +77,7 @@ class Result(BaseModel):
     available_seats: list[str] | None = None
     available_count: int | None = None
     booked_seat: str | None = None
+    appointment: Appointment | None = None
 
 
 def structure_error() -> SourceError:
@@ -157,11 +175,16 @@ async def ready(page, root: Path):
     response = await browser.navigate(page, HOME, inspect_auth=False)
     if not response.ok:
         raise SourceError("request_failed", f"图书馆预约系统返回 HTTP {response.status}。")
+    return await _wait_session(page, root)
+
+
+async def _wait_session(page, root):
     submitted = False
     previous_attempt = (root / LOGIN_ATTEMPT).exists()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 34
     while loop.time() < deadline:
+        tick = loop.time()
         if "/pageVerify" in page.url and page.url.startswith(H5):
             raise login_required()
         # UIS and the H5 can replace the document between inspection and evaluation.
@@ -172,9 +195,24 @@ async def ready(page, root: Path):
                 if previous_attempt and await page.locator(credentials.ACCOUNT_SELECTOR).count():
                     raise login_required()
                 submitted = await credentials.submit_password(page, root, keyboard=True, attempt_file=LOGIN_ATTEMPT)
-            if page.url.startswith(H5) and await page.evaluate("Boolean(sessionStorage.getItem('token'))"):
-                return
-        await page.wait_for_timeout(250)
+            if page.url.startswith(H5):
+                # Wait inside the document instead of polling the driver every 250 ms.
+                # A navigation or verification page must go back through the outer checks.
+                signal = await page.wait_for_function(
+                    "() => Boolean(sessionStorage.getItem('token')) || location.href.includes('/pageVerify')",
+                    polling=50, timeout=250)
+                await signal.dispose()
+                if not page.url.startswith(H5) or "/pageVerify" in page.url:
+                    continue
+                token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+                if page.url.startswith(H5) and "/pageVerify" not in page.url:
+                    if not token:
+                        raise login_required()
+                    return token
+        # Navigation can interrupt a wait immediately. Bound driver work on errors.
+        delay = .25 - (loop.time() - tick)
+        if delay > 0:
+            await page.wait_for_timeout(round(delay * 1000))
     if browser.auth_url(page.url) or (page.url.startswith(H5) and "#/login" in page.url):
         raise login_required()
     raise SourceError("request_failed", "图书馆未在 UIS 回跳后建立预约会话。")
@@ -266,6 +304,13 @@ async def list_areas(client, token, day):
 
 
 async def submit(page, request, slot: Slot) -> Result:
+    button = await _select_button(page, request, slot)
+    if isinstance(button, Result):
+        return button
+    return await _confirm(page, request, button)
+
+
+async def _select_button(page, request, slot):
     query = urlencode({"date": request.day, "area": request.area_id})
     await page.goto(H5 + "#/seat-select?" + query, wait_until="domcontentloaded", timeout=12000)
     start, end = slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")
@@ -285,8 +330,11 @@ async def submit(page, request, slot: Slot) -> Result:
     except browser.BrowserError:
         if browser.auth_url(page.url) or "/pageVerify" in page.url:
             raise login_required() from None
-        return Result(status="unavailable", message="无法在学校页面确认该时段和座位仍可预约。")
+        return Result(status="request_failed", message="学校页面加载或选座失败，尚未提交预约。")
+    return button
 
+
+async def _confirm(page, request, button):
     try:
         async with page.expect_response(
             lambda response: response.url == ORIGIN + CONFIRM_PATH and response.request.method == "POST",
@@ -307,6 +355,56 @@ async def submit(page, request, slot: Slot) -> Result:
     return Result(status="booking_unknown", message="未能确认提交结果。请先在学校系统查看当前预约，避免重复提交。")
 
 
+def receipt_appointment(data, area: Area, request: live.LibraryQuery, submitted_at: datetime) -> Appointment | None:
+    """Return a recent, unambiguous school order matching this specific submission."""
+    rows = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return None
+    matches = []
+    end = datetime.fromisoformat(f"{request.day}T{request.end_time}")
+    displayed_end = (end - timedelta(seconds=1)).strftime("%H:%M:%S")
+    expected_end = {request.end_time, f"{request.end_time}:00", displayed_end, displayed_end[:5]}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ident = str(row.get("id", "")).strip()
+        seat = optional_label(row, "name", "seatName", "seat_name") or ""
+        location = optional_label(row, "nameMerge", "ennameMerge", "areaName", "area_name") or ""
+        day = optional_label(row, "day")
+        start = optional_label(row, "start")
+        finish = optional_label(row, "end")
+        created = optional_label(row, "createTime")
+        label = optional_label(row, "statusName", "enStatusName")
+        if (not re.fullmatch(r"[0-9]{1,20}", ident) or seat != request.seat
+                or not area.room or not location.endswith(area.room)
+                or (area.library and not location.startswith(area.library))
+                or day not in {request.day, request.day[5:]}
+                or not start or start[:5] != request.start_time
+                or finish not in expected_end
+                or not label or not created):
+            continue
+        try:
+            created_at = datetime.fromisoformat(created)
+        except ValueError:
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=TZ)
+        if created_at < submitted_at - timedelta(seconds=2):
+            continue
+        raw_status = row.get("status")
+        status_code = (
+            str(raw_status).strip() or None
+            if raw_status is not None and not isinstance(raw_status, bool)
+            else None
+        )
+        matches.append(Appointment(
+            id=ident, location=location, seat=seat, day=request.day,
+            start_time=start[:5], end_time=finish[:5], status=label,
+            status_code=status_code, created_at=created,
+        ))
+    return matches[0] if len(matches) == 1 else None
+
+
 def is_booking(request: live.LibraryQuery) -> bool:
     return request.seat is not None or request.any_seat
 
@@ -322,14 +420,22 @@ def booking_validation(request: live.LibraryQuery) -> Result | None:
     return None
 
 
-async def lookup(client, token, request, *, page=None, root=None) -> Result:
+def _slot_key(root, token, request):
+    return (root, sha256(token.encode()).digest(), request.day, request.area_id,
+            request.start_time, request.end_time)
+
+
+async def lookup(client, token, request, *, page=None, root=None, preview=False) -> Result | None:
+    global _recent_open_slot
     if invalid := booking_validation(request):
         return invalid
-    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and not is_booking(request) else None
+    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and (
+        preview or not is_booking(request)) else None
     cached = _area_cache.get(key) if key is not None else None
     area = cached[1].get(request.area_id) if cached and cached[0] > monotonic() else None
-    all_areas = []
-    if area is None:
+    # A catalog lookup has no area_id. Reuse the same dated, token-bound index.
+    all_areas = list(cached[1].values()) if cached and cached[0] > monotonic() and request.area_id is None else []
+    if area is None and not all_areas:
         all_areas = await list_areas(client, token, request.day)
         indexed = {item.id: item for item in all_areas}
         area = indexed.get(request.area_id)
@@ -367,6 +473,8 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
     }))
     details = {"area": area, "slot": slot, "fetched_at": datetime.now(TZ)}
     if not is_booking(request):
+        if root is not None:
+            _recent_open_slot = (monotonic() + 30, _slot_key(root, token, request)) if seats else None
         return Result(status="ok" if seats else "empty", message="学校当前标为可选的座位。",
                       available_count=len(seats), available_seats=seats[:request.limit], **details)
     if request.any_seat:
@@ -377,9 +485,26 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
         request = request.model_copy(update={"seat": seats[0], "any_seat": False})
     elif request.seat not in seats:
         return Result(status="unavailable", message="该座位已不在学校可选列表中。", **details)
+    if preview:
+        # A positive preview never authorizes a write. Re-read the full selection in the H5 session.
+        return None
+    submitted_at = datetime.now(TZ)
     result = await submit(page, request, slot)
+    if result.status == "ok":
+        receipt = None
+        try:
+            async with asyncio.timeout(3):
+                data = await read_api(client, token, MY_SEAT_PATH, {"page": 1, "limit": 10})
+                receipt = receipt_appointment(data, area, request, submitted_at)
+        except (SourceError, httpx.HTTPError, OSError, TimeoutError, ValueError):
+            # The school already accepted the booking. Never retry the write.
+            pass
+        details["appointment"] = receipt
+        details["message"] = (
+            f"{result.message}订单状态：{receipt.status}。"
+            if receipt else f"{result.message}签到状态未确认，请在学校系统查看。"
+        )
     return result.model_copy(update=details)
-
 
 
 async def save_from_page(page, root: Path):
@@ -400,8 +525,7 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
         return invalid
     page = await context.new_page()
     try:
-        await ready(page, root)
-        token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+        token = await ready(page, root)
         if token is None:
             raise login_required()
         async with http_session.direct_client(scope=("library", root), timeout=10) as client:
@@ -421,6 +545,25 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
             await page.close()
 
 
+async def _preview(root, token, request):
+    """Only a definite negative can stop the flow. No browser or submission here."""
+    hint = _recent_open_slot
+    if hint and hint[0] > monotonic() and hint[1] == _slot_key(root, token, request):
+        return None
+    try:
+        async with asyncio.timeout(PRECHECK_SECONDS):
+            async with http_session.direct_client(scope=("library", root), timeout=PRECHECK_SECONDS) as client:
+                result = await lookup(client, token, request, root=root, preview=True)
+                if result and result.status in ("unavailable", "empty"):
+                    return result
+    except SourceError as error:
+        if error.status != "login_required":
+            raise
+    except (TimeoutError, httpx.HTTPError):
+        pass  # No write attempted. Fall back to the original browser flow once.
+    return None
+
+
 async def query(request: live.LibraryQuery) -> Result:
     try:
         date.fromisoformat(request.day)
@@ -437,7 +580,11 @@ async def query(request: live.LibraryQuery) -> Result:
         if active is not None:
             return active
         with browser.profile_lock() as root:
-            if not is_booking(request) and (token := load_token(root)):
+            token = load_token(root)
+            if token and is_booking(request):
+                if negative := await _preview(root, token, request):
+                    return negative
+            elif token:
                 async with http_session.direct_client(scope=("library", root), timeout=10) as client:
                     try:
                         return await lookup(client, token, request, root=root)

@@ -10,7 +10,8 @@ class TimetableRequestTest(unittest.IsolatedAsyncioTestCase):
         get = AsyncMock(side_effect=["semesters", "print data"])
         with (patch.object(browser, "get_body", get),
               patch.object(browser, "timetable_html", AsyncMock()) as navigate,
-              patch.object(services.p, "semester", return_value=("1", "monday")),
+              patch.object(services.p, "semester_entries", return_value=("1", {})),
+              patch.object(services.p, "resolve_semester", return_value=("1", "monday")),
               patch.object(services.p, "student_table", return_value={"fixture": True})):
             result = await services.timetable_data(object(), object(), browser.JWGL)
         self.assertEqual(result, ({"fixture": True}, "1", "monday"))
@@ -22,7 +23,8 @@ class TimetableRequestTest(unittest.IsolatedAsyncioTestCase):
         get = AsyncMock(side_effect=[SourceError("login_required", "需要重新登录"), "print data"])
         with (patch.object(browser, "get_body", get),
               patch.object(browser, "timetable_html", AsyncMock(return_value="semesters")) as navigate,
-              patch.object(services.p, "semester", return_value=("1", "monday")),
+              patch.object(services.p, "semester_entries", return_value=("1", {})),
+              patch.object(services.p, "resolve_semester", return_value=("1", "monday")),
               patch.object(services.p, "student_table", return_value={"fixture": True})):
             result = await services.timetable_data(object(), page, browser.JWGL)
         self.assertEqual(result, ({"fixture": True}, "1", "monday"))

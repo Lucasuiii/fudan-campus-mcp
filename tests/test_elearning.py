@@ -147,21 +147,65 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_course_updates_filter_canvas_timestamps_and_retain_partial_results(self):
         request = AsyncMock()
-        async def load(_request, path, _params):
-            if path == "/api/v1/announcements":
+        async def load(_request, url):
+            if "/api/v1/announcements?" in url:
                 raise SourceError("unsupported", "示例课程没有开放公告")
             return [
                 {"id": 1, "name": "8 日北京时间已更新", "updated_at": "2042-09-07T16:30:00Z"},
                 {"id": 2, "name": "7 日已更新", "updated_at": "2042-09-07T15:30:00Z"},
                 {"id": 3, "name": "无更新时间"},
-            ]
-        with patch.object(elearning, "rows", load):
+            ], ""
+        with patch.object(elearning, "fetch_json", load):
             result = await elearning.read(request, live.ElearningQuery(
                 source="elearning", operation="updates", course_id="7", since="2042-09-08",
             ))
         self.assertEqual(result.status, "partial")
         self.assertEqual([(item.id, item.kind) for item in result.items], [("1", "assignment")])
         self.assertEqual([report.status for report in result.sources], ["unsupported", "ok"])
+
+    async def test_announcement_limit_applies_after_stable_sort(self):
+        op = live.ElearningQuery(source="elearning", operation="announcements", course_id="7", excerpt_limit=2)
+        self.assertNotIn("excerpt_limit", op.model_dump())
+        rows = [dict(id=i, context_code="course_7", title="notice", message=f"<p>body {i}</p>",
+                     posted_at=f"2042-03-0{day}T10:00:00Z" if day else None)
+                for i, day in enumerate([1, 0, 3, 3, 2], 1)]
+        with patch.object(elearning, "fetch_json", side_effect=[(rows[:2], '<?page=2>; rel="next"'), (rows[2:], "")]), \
+                patch.object(elearning, "announcement_excerpt", wraps=elearning.announcement_excerpt) as excerpt:
+            result = await elearning.read(None, op)
+            self.assertEqual([it.id for it in result.items], ["3", "4", "5", "1", "2"])
+            self.assertEqual([it.excerpt for it in result.items[:2]], ["body 3", "body 4"])
+            self.assertEqual(excerpt.call_count, 2)
+        with patch.object(elearning, "fetch_json", return_value=(rows, "")):
+            all_items = await elearning.read(None, op.model_copy(update={"excerpt_limit": None}))
+            self.assertEqual(result.items[:2], all_items.items[:2])
+            self.assertTrue(all(i.excerpt for i in all_items.items))
+
+    async def test_all_announcement_batches_keep_bodies_and_ties(self):
+        op = live.ElearningQuery(source="elearning", operation="announcements", course_id="7")
+        rows = [dict(id=i, title="notice", message=f"<p>{i}</p>", context_code="course_7") for i in range(1, 107)]
+        for limit in (None, 3):
+            with patch.object(elearning, "fetch_json", side_effect=[
+                    (rows[:100], '<?page=2>; rel="next"'), (rows[100:], "")]):
+                result = await elearning.read(None, op.model_copy(update={"excerpt_limit": limit}))
+                self.assertEqual(len(result.items), 106)
+                self.assertEqual([it.excerpt for it in result.items if it.excerpt],
+                                 [str(i) for i in range(1, (limit or 106) + 1)])
+
+    async def test_invalid_second_page_fails_instead_of_leaking_partial_list(self):
+        op = live.ElearningQuery(source="elearning", operation="assignments", course_id="7")
+        for bad in ([None], [dict(name="bad", id=2, course_id=8)]):
+            with patch.object(elearning, "fetch_json", side_effect=[
+                    ([dict(id=1, name="one")], '<?page=2>; rel="next"'), (bad, "")]):
+                with self.assertRaises(SourceError):
+                    await elearning.read(None, op)
+
+    async def test_offscreen_announcement_still_checks_course(self):
+        op = live.ElearningQuery(source="elearning", operation="announcements", course_id="7", excerpt_limit=1)
+        data = [dict(id=1, title="valid", context_code="course_7"), dict(id=2, title="wrong", context_code="course_8")]
+        with patch.object(elearning, "fetch_json", return_value=(data, "")), \
+                patch.object(elearning, "announcement_excerpt", side_effect=AssertionError):
+            with self.assertRaises(SourceError):
+                await elearning.read(None, op)
 
     def test_submission_status_uses_only_explicit_canvas_evidence(self):
         cases = [

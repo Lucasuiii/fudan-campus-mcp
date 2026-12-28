@@ -43,9 +43,12 @@ def direct_client(*, scope=None, **kwargs) -> httpx.AsyncClient:
     if scope is None or pools is None:
         return httpx.AsyncClient(trust_env=False, **kwargs)
     if scope not in pools:
+        # Idle expiry only. No heartbeat or connection is opened here.
+        system = scope[0] if isinstance(scope, tuple) and scope else None
+        expiry = {"jwgl": 65, "elearning": 165, "webvpn": 55}.get(system, 20)
         pools[scope] = httpx.AsyncHTTPTransport(
             trust_env=False,
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=20),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=expiry),
         )
     return httpx.AsyncClient(trust_env=False, transport=_BorrowedTransport(pools[scope]), **kwargs)
 
@@ -183,6 +186,12 @@ class Client:
 
     async def storage_state(self) -> dict:
         return {"cookies": [_cookie_dict(c) for c in self._client.cookies.jar], "origins": []}
+
+    def replace_cookies(self, cookies):
+        jar = CookieJar()
+        for item in cookies:
+            jar.set_cookie(_build_cookie(item))
+        self._client.cookies = jar
 
     async def dispose(self) -> None:
         await self._client.aclose()
