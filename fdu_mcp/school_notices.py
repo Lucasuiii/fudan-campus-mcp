@@ -1,4 +1,5 @@
 """Login-free notice aggregation across Fudan departments and schools (42 sources)."""
+import asyncio
 import re
 from datetime import date, datetime
 from urllib.parse import urljoin, urlsplit
@@ -7,7 +8,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import parsers as p
+from . import http_session, parsers as p
 
 FILE_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|png|jpe?g|gif|mp4)(?:\?|$)", re.I)
 FULL_DATE_RE = re.compile(r"(?<!\d)(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?!\d)")
@@ -213,16 +214,31 @@ def parse_notice_list(html: str, page_url: str) -> list[NoticeItem]:
     soup = BeautifulSoup(html, "html.parser")
     base_no_hash = page_url.split("#")[0]
     found: dict[str, NoticeItem] = {}
+    single = {}
 
-    for a in soup.select("a[href]"):
+    def one_target(container):
+        # Keep identities local to this DOM. Hashing a Tag serializes its subtree.
+        key = id(container)
+        if key not in single:
+            first = None
+            for child in container.descendants:
+                if child.name != "a" or not (target := child.get("href")):
+                    continue
+                if first is not None and target != first:
+                    single[key] = False
+                    return False
+                first = target
+            single[key] = first is not None
+        return single[key]
+
+    for a in soup.find_all("a", href=True):
         href = a.get("href")
         if not href or href.startswith("#") or href.lower().startswith("javascript:"):
             continue
         row = a.find_parent(["li", "tr", "article", "dd"]) or a.find_parent("div")
         if row is None or row.name in ("body", "html"):
             continue
-        row_hrefs = {x.get("href") for x in row.select("a[href]") if x.get("href")}
-        if len(row_hrefs) != 1:
+        if not one_target(row):
             continue
         full = _source_link(page_url, href)
         if not full or full == base_no_hash or FILE_RE.search(urlsplit(full).path):
@@ -235,8 +251,7 @@ def parse_notice_list(html: str, page_url: str) -> list[NoticeItem]:
         row_text = _clean(row.get_text(" ", strip=True))
         dt = find_date(row_text.replace(title, " ")) or find_date(row_text)
         if not dt and row.parent is not None and row.parent.name not in ("body", "html"):
-            parent_hrefs = {x.get("href") for x in row.parent.select("a[href]") if x.get("href")}
-            if len(parent_hrefs) == 1:
+            if one_target(row.parent):
                 p_text = _clean(row.parent.get_text(" ", strip=True))
                 dt = find_date(p_text.replace(title, " ")) or find_date(p_text)
         if not dt:
@@ -330,7 +345,7 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             sources=list(SOURCES),
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+        async with http_session.direct_client(scope="schools", timeout=15.0) as client:
             resp = await _fetch_notice(client, matched.url)
         if not resp.is_success:
             return ListResult(
@@ -338,7 +353,7 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
                 message=f"{matched.name}官网返回 HTTP {resp.status_code}（部分站点可能限校园网访问）。",
                 matched_source=matched,
             )
-        items = parse_notice_list(resp.text, str(resp.url))
+        items = await asyncio.to_thread(parse_notice_list, resp.text, str(resp.url))
         if keyword and keyword.strip():
             kw = keyword.strip().lower()
             items = [it for it in items if kw in it.title.lower()]
@@ -376,7 +391,7 @@ async def query_detail(url: str) -> DetailResult:
             if article.attachments else None,
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+        async with http_session.direct_client(scope="schools", timeout=15.0) as client:
             resp = await _fetch_notice(client, cleaned)
         if not resp.is_success:
             return DetailResult(status="request_failed", message=f"通知页面返回 HTTP {resp.status_code}。")

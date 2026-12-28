@@ -5,7 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from pydantic import BaseModel
 
 try:
@@ -82,7 +82,8 @@ def text(node) -> str | None:
 
 
 def semester_entries(html: str) -> tuple[str, dict]:
-    option = BeautifulSoup(html, "html.parser").select_one("#allSemesters option")
+    selector = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer(id="allSemesters"))
+    option = selector.select_one("#allSemesters option")
     script = re.search(r'''\bvar\s+semesters\s*=\s*JSON\.parse\(\s*(['"])(.*?)\1\s*\)\s*;''', html, re.S)
     if option is None or not str(option.get("value", "")).isdigit() or not script:
         raise changed("课表页缺少学期选择或学期元数据。")
@@ -104,6 +105,10 @@ def semester_entries(html: str) -> tuple[str, dict]:
 
 def semester(html: str, wanted: str | None = None, *, today: CalendarDate | None = None) -> tuple[str, CalendarDate]:
     default, by_id = semester_entries(html)
+    return resolve_semester(default, by_id, wanted, today=today)
+
+
+def resolve_semester(default, by_id, wanted=None, *, today=None):
     try:
         semester_id = wanted or default
         if wanted is None:

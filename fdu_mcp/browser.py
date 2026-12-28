@@ -113,6 +113,13 @@ def read_routes(root: Path) -> dict:
     raise SourceError("request_failed", "浏览器入口配置无法读取，请再次手动登录并确认入口。")
 
 
+def profile_identity(root: Path):
+    """Invalidate academic state when either the profile or its routes are replaced."""
+    route = (root / "routes.json").stat()
+    profile = (root / "chromium").stat()
+    return route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino
+
+
 def save_routes(root: Path, routes: dict) -> None:
     temporary = root / ".routes.tmp"
     temporary.write_text(json.dumps(routes), encoding="utf-8")
@@ -120,6 +127,8 @@ def save_routes(root: Path, routes: dict) -> None:
 
 
 def clear_browser(root: Path) -> None:
+    (root / "jwgl-direct.json").unlink(missing_ok=True)
+    (root / "canteen-session.json").unlink(missing_ok=True)
     profile = root / "chromium"
     if profile.exists():
         private_dir(profile)
@@ -239,12 +248,14 @@ class _IdleBrowserPool:
         self.key = None
         self.context = None
         self.playwright_cm = None
-        if context is not None:
-            with suppress(Exception):
-                await context.close()
-        if pcm is not None:
-            with suppress(Exception):
-                await pcm.__aexit__(None, None, None)
+        try:
+            if context is not None:
+                await _close_context(context)
+        finally:
+            if pcm is not None:
+                with suppress(Exception):
+                    async with asyncio.timeout(6):
+                        await pcm.__aexit__(None, None, None)
 
     def schedule_reclaim(self):
         self._cancel_timer()
@@ -264,6 +275,12 @@ class _IdleBrowserPool:
 
 
 _idle_pool: _IdleBrowserPool | None = None
+
+
+async def _close_context(context):
+    with suppress(Exception):
+        async with asyncio.timeout(5):
+            await context.close()
 
 
 @asynccontextmanager
@@ -289,14 +306,24 @@ async def discard_pooled_browser() -> None:
         await pool.close_current()
 
 
+def _chrome_installed() -> bool:
+    """Look in the folders Playwright searches on Windows, so that both agree on whether Chrome is there."""
+    folders = [os.environ.get(name) for name in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)")]
+    if drive := os.environ.get("HOMEDRIVE"):  # An MCP client may start us without PROGRAMFILES.
+        folders += [f"{drive}/Program Files", f"{drive}/Program Files (x86)"]
+    return any(folder and (Path(folder) / "Google/Chrome/Application/chrome.exe").is_file() for folder in folders)
+
+
 def _launch_options(profile: Path, *, manual: bool, extra_args: tuple[str, ...], user_agent: str | None) -> dict:
     args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
             "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *extra_args]
-    options = (
-        {"channel": "chrome"}
-        if sys.platform in {"darwin", "win32"} or Path("/usr/bin/google-chrome").is_file()
-        else {"executable_path": "/usr/bin/chromium"}
-    )
+    if sys.platform == "win32":
+        # Edge ships with Windows. It signs its window in with the Windows account, so --disable-sync must stay.
+        options = {"channel": "chrome" if _chrome_installed() else "msedge"}
+    elif sys.platform == "darwin" or Path("/usr/bin/google-chrome").is_file():
+        options = {"channel": "chrome"}
+    else:
+        options = {"executable_path": "/usr/bin/chromium"}
     return {
         "user_data_dir": profile,
         "headless": not manual,
@@ -336,7 +363,9 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
         key = (str(root), profile_stat.st_dev, profile_stat.st_ino, tuple(extra_args), user_agent)
         async with pool.lock:
             pool._cancel_timer()
-            if pool.key != key or pool.context is None:
+            disconnected = (pool.context is not None and getattr(pool.context, "browser", None)
+                            and not pool.context.browser.is_connected())
+            if pool.key != key or pool.context is None or disconnected:
                 await pool.close_current()
                 profile = prepare_browser(root)
                 pcm = async_playwright()
@@ -345,15 +374,16 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
                     kwargs = _launch_options(profile, manual=False, extra_args=extra_args, user_agent=user_agent)
                     context = await playwright.chromium.launch_persistent_context(**kwargs)
                     await _prepare_context(context, root, manual=False)
-                except Exception:
+                except BaseException:
                     with suppress(Exception):
-                        await pcm.__aexit__(None, None, None)
+                        async with asyncio.timeout(6):
+                            await pcm.__aexit__(None, None, None)
                     raise
                 pool.key, pool.playwright_cm, pool.context = key, pcm, context
             failed = False
             try:
                 yield pool.context
-            except Exception:
+            except BaseException:
                 failed = True
                 raise
             finally:
@@ -379,7 +409,7 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
             if sys.platform == "win32":
                 with suppress(BrowserError, OSError, ValueError):
                     _save_win_cookies(root, await context.cookies())
-            await context.close()
+            await _close_context(context)
 
 
 def login_required() -> SourceError:

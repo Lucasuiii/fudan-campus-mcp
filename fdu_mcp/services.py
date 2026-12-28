@@ -1,4 +1,6 @@
 import asyncio
+import json
+import sys
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -15,10 +17,11 @@ from . import published_exams
 
 QUERY_LOCK = asyncio.Lock()
 
-# Keep only the direct teach-affairs session, in the current stdio process.
+# A short-lived direct session is shared only inside the private Linux profile.
 _JWGL_HOST = urlsplit(b.JWGL).hostname
 _JWGL_COOKIE_DOMAINS = {_JWGL_HOST, "fudan.edu.cn"}
-_JWGL_SESSION_TTL = 15 * 60
+_JWGL_SESSION_TTL = 30 * 60
+_JWGL_MAX_AGE = 60 * 60
 
 
 class BrowserNeeded(Exception):
@@ -31,6 +34,7 @@ class _JwglSession:
     deadline: float
     cookies: list[dict] = field(default_factory=list, repr=False)
     http_cookies: list[Cookie] | None = field(default=None, repr=False)
+    hard_deadline: float = field(default_factory=lambda: monotonic() + _JWGL_MAX_AGE)
 
     def for_browser(self):
         if self.http_cookies is not None:
@@ -46,11 +50,9 @@ def _jwgl_session_key(root: Path):
     if not routes.get("jwgl") or b.configured_jwgl(routes) != b.JWGL:
         return None
     try:
-        route = (root / "routes.json").stat()
-        profile = (root / "chromium").stat()
+        return (root, *b.profile_identity(root))
     except FileNotFoundError:
         return None
-    return root, route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino
 
 
 def _jwgl_cookies(cookies):
@@ -62,8 +64,9 @@ def _jwgl_cookies(cookies):
     ]
 
 
-async def _read_portal_http(client, snapshot, root, request, reader):
-    result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
+async def _read_portal_http(client, snapshot, root, request, reader, *, verified_terms=None):
+    context = SimpleNamespace(request=client, verified_terms=verified_terms)
+    result = await reader(context, root, request, api_only=True)
     if result.status == "login_required":
         return None
     if result.status in {"ok", "empty"}:
@@ -97,34 +100,97 @@ async def _read_jwgl_api(snapshot, root, request, reader):
         await client.dispose()
 
 
+def _restore_direct(root, key):
+    if not root or key is None or sys.platform != "linux":
+        return None
+    path = root / "jwgl-direct.json"
+    try:
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            return None
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        now = time()
+        remaining = saved["until"] - now
+        hard = saved.get("hard_until", saved["until"]) - now
+        if not (0 < remaining <= _JWGL_SESSION_TTL and 0 < hard <= _JWGL_MAX_AGE):
+            path.unlink(missing_ok=True)
+            return None
+        if saved["profile"] == list(key[1:]):
+            cookies = _jwgl_cookies(saved["cookies"])
+            if cookies and all(c["domain"].lower() == _JWGL_HOST for c in cookies):
+                return _JwglSession(key, monotonic() + min(remaining, hard), cookies,
+                                    hard_deadline=monotonic() + hard)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _remember_direct(root, snapshot):
+    if not root or sys.platform != "linux":
+        return
+    from .forum_vpn import save_private_json
+    with suppress(OSError, ValueError, TypeError, KeyError):
+        cookies = [c for c in snapshot.for_browser() if c["domain"].lower() == _JWGL_HOST]
+        path = root / "jwgl-direct.json"
+        if not cookies:
+            path.unlink(missing_ok=True)
+            return
+        now, clock = time(), monotonic()
+        hard = now + min(_JWGL_MAX_AGE, snapshot.hard_deadline - clock)
+        expires = [c["expires"] for c in cookies if c["expires"] != -1]
+        until = min(now + min(_JWGL_SESSION_TTL, snapshot.deadline - clock), hard, *expires)
+        if until <= now:
+            path.unlink(missing_ok=True)
+            return
+        save_private_json(path, {"profile": list(snapshot.key[1:]), "cookies": cookies,
+                                 "until": until, "hard_until": hard})
+
+
 async def read_with_jwgl_session(root, request, reader):
     """Use the query's existing profile lock for both API requests and browser fallback."""
     global _jwgl_session
     key = _jwgl_session_key(root)
-    snapshot = _jwgl_session
+    # On Linux the private, profile-bound snapshot is authoritative across processes.
+    on_disk = bool(root) and sys.platform == "linux"
+    snapshot = _restore_direct(root, key) if on_disk else _jwgl_session
     render_cookies = None
     if snapshot is not None and key == snapshot.key and monotonic() < snapshot.deadline:
+        prior = snapshot.for_browser() if on_disk else None
         try:
             result = await _read_jwgl_api(snapshot, root, request, reader)
         except BrowserNeeded:
             render_cookies = snapshot.for_browser()
         else:
             if result is not None:
+                if result.status in {"ok", "empty"}:
+                    # Only a live, validated response renews the idle lease.
+                    now = monotonic()
+                    renewal = min(now + _JWGL_SESSION_TTL, snapshot.hard_deadline)
+                    if renewal - snapshot.deadline >= 60 or (on_disk and prior != snapshot.for_browser()):
+                        snapshot.deadline = renewal
+                        _remember_direct(root, snapshot)
                 return result
+            if root:
+                with suppress(OSError):
+                    (root / "jwgl-direct.json").unlink(missing_ok=True)
 
     _jwgl_session = None
     if key is not None and render_cookies is None:
-        async with jwgl_cas.new_client() as client:
-            cookies = await jwgl_cas.establish(root, client)
-            if cookies:
+        async with jwgl_cas.new_client(scope=("jwgl", root)) as client:
+            authenticated = await jwgl_cas.establish(root, client)
+            if authenticated:
+                cookies, verified_terms = authenticated
                 snapshot = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, http_cookies=cookies)
                 try:
-                    result = await _read_portal_http(client, snapshot, root, request, reader)
+                    result = await _read_portal_http(client, snapshot, root, request, reader,
+                                                     verified_terms=verified_terms)
                 except BrowserNeeded:
                     render_cookies = snapshot.for_browser()
                 else:
                     if result is not None:
-                        _jwgl_session = snapshot
+                        if not on_disk:
+                            _jwgl_session = snapshot
+                        if result.status in {"ok", "empty"}:
+                            _remember_direct(root, snapshot)
                         return result
 
     async with b.browser(root) as context:
@@ -136,7 +202,10 @@ async def read_with_jwgl_session(root, request, reader):
             with suppress(b.BrowserError, KeyError, TypeError, ValueError):
                 cookies = _jwgl_cookies(await context.cookies())
                 if cookies:
-                    _jwgl_session = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, cookies)
+                    snapshot = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, cookies)
+                    if not on_disk:
+                        _jwgl_session = snapshot
+                    _remember_direct(root, snapshot)
         return result
 
 
@@ -155,10 +224,20 @@ async def timetable_page(context, page, base: str, *, root=None):
     return html
 
 
+async def timetable_terms(context, page, base: str, *, root=None):
+    terms = None
+    if page is None and base + b.TIMETABLE_PATH == jwgl_cas.TIMETABLE and isinstance(context, SimpleNamespace):
+        terms = vars(context).pop("verified_terms", None)
+    if terms is None:
+        html = await timetable_page(context, page, base, root=root)
+        terms = p.semester_entries(html)
+    return terms
+
+
 async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
-    html = await timetable_page(context, page, base, root=root)
+    terms = await timetable_terms(context, page, base, root=root)
     url = base + b.TIMETABLE_PATH
-    semester_id, monday = p.semester(html, wanted)
+    semester_id, monday = p.resolve_semester(*terms, wanted)
     body = await b.get_body(context, f"{url}/semester/{semester_id}/print-data", url)
     return p.student_table(body), semester_id, monday
 
