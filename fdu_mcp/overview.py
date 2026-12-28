@@ -247,6 +247,15 @@ def assemble(start, end, items, reports):
     return Result(status=status, start_date=start, end_date=end, items=items, sources=reports)
 
 
+def assignments_view(result, *, overdue_before):
+    items = [item for item in result.items if item.category == "作业截止"
+             and item.due_at is not None and item.due_at < overdue_before]
+    filtered = assemble(result.start_date, result.end_date, items, result.sources)
+    filtered.view = "assignments"
+    filtered.message = result.message
+    return filtered
+
+
 def todo_view(result, *, overdue_before=None):
     items = [item if item.submission_status is not None else item.model_copy(update={"submission_status": "unknown"})
              for item in result.items if item.category == "作业截止"
@@ -437,8 +446,11 @@ async def query(request):
                 # A portal failure must not invalidate a separately verified Canvas result.
                 found = await saved
                 if found is None:
-                    found = [], [report(ASSIGNMENTS, error=p.SourceError(
-                        "login_required", "未能通过已保存的 eLearning 会话读取作业，请单独查询 DDL。"))]
+                    needs_login = (isinstance(error, p.SourceError) and error.status == "login_required"
+                                   and not (root / elearning.SESSION_FILE).exists())
+                    reason = (p.SourceError("login_required", "请先登录以查询作业。") if needs_login else
+                              p.SourceError("request_failed", "作业状态未核实，请单独查询 eLearning 作业。"))
+                    found = [], [report(ASSIGNMENTS, error=reason)]
                 entries, summaries = found
                 reports = [report(source, error=error) for source in (p.COURSES, p.EXAMS)]
                 return assemble(start, end, entries, [*reports, *summaries])

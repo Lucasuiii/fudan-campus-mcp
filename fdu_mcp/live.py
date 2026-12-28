@@ -7,7 +7,7 @@ import secrets
 import sys
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_serializer, model_validator
 
 from . import parsers as p
 
@@ -144,6 +144,16 @@ class OverviewQuery(BaseModel):
     window: OverviewWindow
     assignments_only: bool = False
     course_keyword: str | None = Field(default=None, max_length=100)
+
+    @model_serializer(mode="wrap")
+    def serialize_request(self, handler):
+        # Older login processes reject unknown fields even when set to defaults.
+        data = handler(self)
+        if not self.assignments_only:
+            data.pop("assignments_only", None)
+        if self.course_keyword is None:
+            data.pop("course_keyword", None)
+        return data
 
 
 class CanteenQuery(BaseModel):

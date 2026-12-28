@@ -206,7 +206,9 @@ async def fudan_academic_overview(
         source="overview", window=window or ("today" if view == "agenda" else "week"),
         assignments_only=view == "assignments", course_keyword=course_keyword,
     ))
-    if window == "overdue":
+    if window == "overdue" and view == "assignments":
+        result = overview.assignments_view(result, overdue_before=datetime.now(p.TZ))
+    elif window == "overdue":
         result = overview.todo_view(result, overdue_before=datetime.now(p.TZ))
     elif view == "todo":
         result = overview.todo_view(result)

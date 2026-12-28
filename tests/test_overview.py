@@ -1,13 +1,17 @@
+import json
 from datetime import date, datetime
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Literal
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from fdu_mcp import elearning, overview, parsers as p
-from fdu_mcp.live import OverviewQuery
+from pydantic import BaseModel, ConfigDict
+
+from fdu_mcp import __main__ as main_module, elearning, overview, parsers as p
+from fdu_mcp.live import OverviewQuery, OverviewWindow
 
 
 class OverviewTest(unittest.TestCase):
@@ -79,6 +83,36 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual({(item.title, item.submission_status) for item in result.items},
                          {("pending", "pending"), ("None", "unknown"), ("考试", None)})
         self.assertEqual(len(agenda.items), 6)
+
+    def test_overview_query_omits_default_new_fields_in_json(self):
+        class LegacyOverviewQuery(BaseModel):
+            model_config = ConfigDict(extra="forbid", strict=True)
+            source: Literal["overview"]
+            window: OverviewWindow
+
+        for query in (
+            OverviewQuery(source="overview", window="today"),
+            OverviewQuery(source="overview", window="week", assignments_only=False, course_keyword=None),
+        ):
+            payload = query.model_dump_json()
+            self.assertEqual(json.loads(payload), {"source": "overview", "window": query.window})
+            LegacyOverviewQuery.model_validate_json(payload)
+
+        both = OverviewQuery(source="overview", window="week", assignments_only=True, course_keyword="MATH")
+        self.assertEqual(
+            json.loads(both.model_dump_json()),
+            {"source": "overview", "window": "week", "assignments_only": True, "course_keyword": "MATH"},
+        )
+        only_flag = OverviewQuery(source="overview", window="today", assignments_only=True)
+        self.assertEqual(
+            json.loads(only_flag.model_dump_json()),
+            {"source": "overview", "window": "today", "assignments_only": True},
+        )
+        empty_keyword = OverviewQuery(source="overview", window="today", course_keyword="")
+        self.assertEqual(
+            json.loads(empty_keyword.model_dump_json()),
+            {"source": "overview", "window": "today", "course_keyword": ""},
+        )
 
 
 class DeadlineTest(unittest.IsolatedAsyncioTestCase):
@@ -230,3 +264,47 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.title for item in entries], ["已读取作业"])
         self.assertEqual(reports[1].source, f"{overview.ASSIGNMENTS} · 示例二")
         self.assertEqual(reports[1].status, "request_failed")
+
+    async def test_overdue_assignments_view_keeps_completed_and_filters_future_today(self):
+        day = date(2042, 9, 10)
+        now = datetime(2042, 9, 10, 12, tzinfo=p.TZ)
+        rows = [
+            overview.Entry(category="作业截止", source=overview.ASSIGNMENTS, title=title, date=day,
+                           due_at=now.replace(hour=hour) if hour is not None else None,
+                           submission_status=status)
+            for title, hour, status in (
+                ("待交", 10, "pending"),
+                ("待核对", 10, "unknown"),
+                ("已交", 10, "submitted"),
+                ("无需提交", 10, "not_required"),
+                ("下午未到期", 14, "pending"),
+                ("无截止时间", None, "pending"),
+            )
+        ]
+        rows.append(overview.Entry(category="普通课程考试", source=p.EXAMS, title="考试", date=day))
+        rows.append(overview.Entry(category="课程", source=p.COURSES, title="课程", date=day))
+        source_result = overview.assemble(day, day, rows, [overview.report(overview.ASSIGNMENTS, entries=rows)])
+        with (patch.object(overview, "query", AsyncMock(return_value=source_result)),
+              patch.object(main_module, "datetime", SimpleNamespace(now=lambda tz=None: now))):
+            assignments = await main_module.fudan_academic_overview(window="overdue", view="assignments")
+            todo = await main_module.fudan_academic_overview(window="overdue", view="todo")
+            agenda = await main_module.fudan_academic_overview(window="overdue", view="agenda")
+        self.assertEqual(assignments.view, "assignments")
+        self.assertEqual({row.title for row in assignments.items}, {"待交", "待核对", "已交", "无需提交"})
+        self.assertEqual(assignments.counts, {"pending": 1, "unknown": 1, "submitted": 1, "not_required": 1})
+        self.assertEqual(todo.view, "todo")
+        self.assertEqual({row.title for row in todo.items}, {"待交", "待核对"})
+        self.assertEqual(agenda.view, "todo")
+        self.assertEqual({row.title for row in agenda.items}, {"待交", "待核对"})
+
+    async def test_teaching_failure_with_missing_saved_canvas_reports_unverified_not_login_required(self):
+        request = OverviewQuery(source="overview", window="today")
+        with (patch.object(overview.live, "relay", return_value=None),
+              patch.object(overview.browser, "profile_lock"),
+              patch.object(overview.services, "read_with_jwgl_session",
+                           side_effect=OSError("offline")),
+              patch.object(overview, "saved_assignment_source", return_value=None)):
+            result = await overview.query(request)
+        self.assertEqual(result.status, "request_failed")
+        self.assertEqual([r.status for r in result.sources], ["request_failed"] * 3)
+        self.assertIn("未核实", result.sources[2].message)
