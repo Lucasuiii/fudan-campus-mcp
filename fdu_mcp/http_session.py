@@ -43,9 +43,12 @@ def direct_client(*, scope=None, **kwargs) -> httpx.AsyncClient:
     if scope is None or pools is None:
         return httpx.AsyncClient(trust_env=False, **kwargs)
     if scope not in pools:
+        # Idle expiry only. No heartbeat or connection is opened here.
+        system = scope[0] if isinstance(scope, tuple) and scope else None
+        expiry = {"jwgl": 65, "elearning": 165, "webvpn": 55}.get(system, 20)
         pools[scope] = httpx.AsyncHTTPTransport(
             trust_env=False,
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=20),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=expiry),
         )
     return httpx.AsyncClient(trust_env=False, transport=_BorrowedTransport(pools[scope]), **kwargs)
 
@@ -165,7 +168,9 @@ class Client:
             else:
                 kwargs["content"] = data
         try:
-            response = await self._client.request(method.upper(), url, **kwargs)
+            from .performance import measure
+            with measure():
+                response = await self._client.request(method.upper(), url, **kwargs)
         except httpx.HTTPError as error:
             raise browser.BrowserError(str(error)) from None
         return _Response(response)

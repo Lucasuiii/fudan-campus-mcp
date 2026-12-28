@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from .dispatch import CampusMCP, Health
 from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
@@ -19,7 +19,7 @@ from . import http_session, live, overview
 from . import parsers as p
 from .services import query, read_from_browser
 
-server = FastMCP("fudan_course_mcp", log_level="CRITICAL")
+server = CampusMCP("fudan_course_mcp", log_level="CRITICAL")
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
 Week = Annotated[StrictInt, Field(ge=1, le=53, description="从周一开始的教学周，第一周为 1。")]
 Semester = Annotated[str, Field(pattern=r"^[0-9]{1,10}$", description="教务学期 ID，默认用课表页默认学期。")]
@@ -153,9 +153,10 @@ async def fudan_school_notices(
     source: Annotated[str, Field(min_length=1, max_length=60, description="部门或院系 ID/名称/简称（如 未来信息创新学院、fit、研究生院、gs、总务处）。留空则返回全部 42 个支持来源列表。")] | None = None,
     keyword: Annotated[str, Field(min_length=1, max_length=100, description="可选标题关键词筛选。")] | None = None,
     limit: Annotated[StrictInt, Field(ge=1, le=50)] = 15,
+    refresh: StrictBool = False,
 ) -> school_notices.ListResult:
-    """免登录查复旦 42 个学校部门与院系官网通知（含未来信息创新学院、研究生院、教务处、总务处等）。不传 source 时返回全部来源清单。"""
-    return await school_notices.query_list(source=source, keyword=keyword, limit=limit)
+    """免登录查复旦 42 个学校部门与院系官网通知（含未来信息创新学院、研究生院、教务处、总务处等）。不传 source 时返回全部来源清单。refresh=true 强刷缓存。"""
+    return await school_notices.query_list(source=source, keyword=keyword, limit=limit, refresh=refresh)
 
 
 @server.tool(annotations=READ_ONLY)
@@ -213,15 +214,15 @@ async def fudan_academic_overview(
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_semesters() -> academic.Result:
-    """查本科教务学期、学期 ID、首个教学周周一和当前学期。"""
+async def fudan_jw_semesters(refresh: StrictBool = False) -> academic.Result:
+    """查本科教务学期、学期 ID、首个教学周周一和当前学期。缓存 6 小时，refresh 可刷新。"""
     return await academic.query(live.AcademicQuery(source="academic", operation="semesters"))
 
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_lessons(keyword: ForumKeyword, semester_id: Semester | None = None,
-                           page: CatalogPage = 1, size: CatalogSize = 20) -> academic.Result:
-    """按课程中文名查询本科开课，返回教学班 ID、教师、学分、开课院系及排课说明。"""
+                           page: CatalogPage = 1, size: CatalogSize = 20, refresh: StrictBool = False) -> academic.Result:
+    """按课程中文名查询本科开课，返回教学班 ID、教师、学分、开课院系及排课说明。refresh 可刷新 5 分钟缓存。"""
     if not keyword.strip():
         return academic.Result(status="invalid_input", message="请提供课程名称。")
     return await academic.query(live.AcademicQuery(
@@ -230,8 +231,8 @@ async def fudan_jw_lessons(keyword: ForumKeyword, semester_id: Semester | None =
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_syllabus(lesson_id: CanvasCourse) -> academic.Result:
-    """用开课查询返回的教学班 ID 读取教学大纲。正文是学校页面内容。"""
+async def fudan_jw_syllabus(lesson_id: CanvasCourse, refresh: StrictBool = False) -> academic.Result:
+    """用开课查询返回的教学班 ID 读取教学大纲。正文是学校页面内容。refresh 可刷新 1 小时缓存。"""
     return await academic.query(live.AcademicQuery(source="academic", operation="syllabus", lesson_id=lesson_id))
 
 
@@ -241,16 +242,17 @@ async def fudan_jw_notices(
     since: ClassroomDay | None = None,
     limit: Annotated[StrictInt, Field(ge=1, le=30)] = 10,
     pages: Annotated[StrictInt, Field(ge=1, le=5)] = 2,
+    refresh: StrictBool = False,
 ) -> notices.Result:
-    """查复旦教务处公开通知。支持按标题关键词、发布日期下限筛选，返回原文链接和扫描范围，无需登录。正文可用 fudan_school_notice_detail 读取。"""
-    return await notices.query(keyword, since, limit, pages)
+    """查复旦教务处公开通知。支持按标题关键词、发布日期下限筛选，返回原文链接和扫描范围，无需登录。refresh=true 强刷缓存。正文可用 fudan_school_notice_detail 读取。"""
+    return await notices.query(keyword, since, limit, pages, refresh)
 
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_teaching_week(
-    day: ClassroomDay | None = None, semester_id: Semester | None = None,
+    day: ClassroomDay | None = None, semester_id: Semester | None = None, refresh: StrictBool = False,
 ) -> academic.Result:
-    """按北京时间的日期查询对应本科教学周及周一至周日范围，默认今天。日期超出已知学期范围时说明限制。"""
+    """按北京时间的日期查询对应本科教学周及周一至周日范围，默认今天。缓存 30 分钟，refresh 可刷新。日期超出已知学期范围时说明限制。"""
     return await academic.query(live.AcademicQuery(
         source="academic", operation="week", day=day, semester_id=semester_id,
     ))
@@ -525,6 +527,15 @@ async def fudan_forum_reply(
     )
 
 
+@server.tool(annotations=READ_ONLY)
+async def fudan_system_status(
+    probe: Literal["academic", "library", "canteen", "elearning", "venue", "forum", "ecard"] | None = None,
+    days: Literal[1, 7, 30] | None = None,
+) -> Health:
+    """days 可选 1/7/30 天详细统计，最多最近 2000 次。默认只查本地状态、近期耗时、缓存和队列。指定 probe 只读实测一个已启用系统，不返回业务内容。"""
+    return await server.health(probe, days)
+
+
 TOOL_MODULES = {
     "academic": (
         fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
@@ -737,7 +748,8 @@ def forum_credentials():
 
 
 async def _serve_stdio():
-    async with b.idle_browser_pool(), http_session.connection_pools():
+    await server.prepare(serving=True)
+    async with b.idle_browser_pool(idle_seconds=15), http_session.connection_pools():
         await server.run_stdio_async()
 
 

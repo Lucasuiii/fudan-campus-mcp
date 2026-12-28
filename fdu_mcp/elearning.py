@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
+from .schema import SharedResult
 
 from . import browser, credentials, http_session, live
 from .forum_vpn import save_private_json
@@ -73,7 +74,7 @@ class FilePage(BaseModel):
     truncated: bool = False
 
 
-class Result(BaseModel):
+class Result(SharedResult):
     status: Status | Literal["partial"]
     message: str
     source: str = "复旦 eLearning"

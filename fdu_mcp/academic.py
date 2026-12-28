@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
+from .schema import SharedResult
 
 from . import browser, live, parsers, services
 
@@ -57,7 +58,7 @@ class SelectedCourse(BaseModel):
     credits: float | None = None
 
 
-class Result(BaseModel):
+class Result(SharedResult):
     status: parsers.Status
     message: str
     source: str = "复旦教务 · 本科开课与教学大纲"

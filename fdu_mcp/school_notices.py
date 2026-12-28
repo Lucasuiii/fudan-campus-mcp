@@ -1,13 +1,15 @@
 """Login-free notice aggregation across Fudan departments and schools (42 sources)."""
+import asyncio
 import re
+from typing import Literal
 from datetime import date, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel
 
-from . import parsers as p
+from . import http_session, parsers as p, public_cache
 
 FILE_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|png|jpe?g|gif|mp4)(?:\?|$)", re.I)
 FULL_DATE_RE = re.compile(r"(?<!\d)(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?!\d)")
@@ -173,7 +175,9 @@ async def _fetch_notice(client: httpx.AsyncClient, url: str) -> httpx.Response:
     if source_host is None:
         raise p.SourceError("invalid_input", "仅支持来源清单中的 HTTPS 通知链接。")
     for _ in range(6):
-        resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=False)
+        from .performance import measure
+        with measure():
+            resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=False)
         if not resp.has_redirect_location:
             return resp
         next_url = _source_link(str(resp.url), resp.headers["location"])
@@ -312,7 +316,23 @@ def parse_notice_detail(html: str, page_url: str) -> DetailResult:
     )
 
 
-async def query_list(source: str | None = None, keyword: str | None = None, limit: int = 15) -> ListResult:
+class Index(BaseModel):
+    status: Literal["ok"] = "ok"
+    fetched_at: AwareDatetime
+    items: list[NoticeItem]
+
+
+async def _load_index(matched):
+    async with http_session.direct_client(scope="schools", timeout=15.0) as client:
+        resp = await _fetch_notice(client, matched.url)
+    if not resp.is_success:
+        raise p.SourceError("request_failed", f"{matched.name}官网返回 HTTP {resp.status_code}（部分站点可能限校园网访问）。")
+    items = await asyncio.to_thread(parse_notice_list, resp.text, str(resp.url))
+    return Index(fetched_at=datetime.now(p.TZ), items=items)
+
+
+async def query_list(source: str | None = None, keyword: str | None = None, limit: int = 15,
+                     refresh: bool = False) -> ListResult:
     if source is None:
         return ListResult(
             status="ok",
@@ -330,15 +350,9 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             sources=list(SOURCES),
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
-            resp = await _fetch_notice(client, matched.url)
-        if not resp.is_success:
-            return ListResult(
-                status="request_failed",
-                message=f"{matched.name}官网返回 HTTP {resp.status_code}（部分站点可能限校园网访问）。",
-                matched_source=matched,
-            )
-        items = parse_notice_list(resp.text, str(resp.url))
+        index = await public_cache.read_index("fudan_school_notices", matched.url, refresh,
+                                              Index, lambda: _load_index(matched))
+        items = index.items
         if keyword and keyword.strip():
             kw = keyword.strip().lower()
             items = [it for it in items if kw in it.title.lower()]
@@ -347,7 +361,7 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             status="ok" if items else "empty",
             message=f"已读取 {matched.name} 通知（{len(items)} 条）。" if items else f"{matched.name} 暂无匹配通知。",
             source=matched.url,
-            fetched_at=datetime.now(p.TZ),
+            fetched_at=index.fetched_at,
             matched_source=matched,
             items=items,
         )
@@ -376,7 +390,7 @@ async def query_detail(url: str) -> DetailResult:
             if article.attachments else None,
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+        async with http_session.direct_client(scope="schools", timeout=15.0) as client:
             resp = await _fetch_notice(client, cleaned)
         if not resp.is_success:
             return DetailResult(status="request_failed", message=f"通知页面返回 HTTP {resp.status_code}。")

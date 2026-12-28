@@ -2,15 +2,16 @@
 import asyncio
 import re
 import unicodedata
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
+from typing import Literal
 from datetime import date as CalendarDate, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, field_validator
 
-from . import browser, credentials, live, parsers as p
+from . import browser, credentials, http_session, live, parsers as p, public_cache
 
 ORIGIN = "https://jwc.fudan.edu.cn"
 INDEX = ORIGIN + "/gzdt/"
@@ -148,9 +149,11 @@ def article_login_required():
 
 
 async def public_article(url):
-    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+    async with http_session.direct_client(scope="notices", timeout=8, follow_redirects=False) as client:
         for _ in range(3):
-            response = await client.get(url)
+            from .performance import measure
+            with measure():
+                response = await client.get(url)
             if response.is_redirect:
                 target = urljoin(url, response.headers.get("location", ""))
                 if browser.auth_url(target) or (
@@ -235,7 +238,31 @@ async def detail(requested):
         return Article(status="request_failed", message="读取教务处通知失败或超时。", source_url=url)
 
 
-async def query(keyword=None, since=None, limit=10, pages=2):
+class Page(BaseModel):
+    status: Literal["ok"] = "ok"
+    fetched_at: AwareDatetime
+    items: list[Notice]
+    next_url: str | None = None
+
+    @field_validator("next_url")
+    @classmethod
+    def check_next(cls, value):
+        if value is not None and (not value or public_url(value) != value
+                                  or not LIST_PATH.fullmatch(urlsplit(value).path) or urlsplit(value).query):
+            raise ValueError("Invalid notice index")
+        return value
+
+
+async def _fetch_page(client, url):
+    from .performance import measure
+    with measure():
+        response = await client.get(url)
+    response.raise_for_status()
+    rows, following = await asyncio.to_thread(parse_page, response.text)
+    return Page(fetched_at=datetime.now(p.TZ), items=rows, next_url=following)
+
+
+async def query(keyword=None, since=None, limit=10, pages=2, refresh=False):
     try:
         since_day = CalendarDate.fromisoformat(since) if since else None
     except ValueError:
@@ -247,17 +274,30 @@ async def query(keyword=None, since=None, limit=10, pages=2):
     visited = set()
     matched = {}
     try:
-        async with asyncio.timeout(25), httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+        async with asyncio.timeout(25), AsyncExitStack() as stack:
+            client = None
+            fetched_at = None
+            generation = ""
+
+            async def load():
+                nonlocal client
+                if client is None:
+                    client = await stack.enter_async_context(http_session.direct_client(
+                        scope="notices", timeout=8, follow_redirects=False))
+                return await _fetch_page(client, url)
+
             for _ in range(pages):
                 if url is None:
                     break
                 if url in visited:
                     raise p.changed("教务处通知分页出现循环。")
-                response = await client.get(url)
-                response.raise_for_status()
-                rows, url = parse_page(response.text)
-                visited.add(str(response.url))
-                for item in rows:
+                page = await public_cache.read_index("fudan_jw_notices", url + generation, refresh, Page, load)
+                visited.add(url)
+                # A changed first page can shift every subsequent page.
+                generation = "|" + page.fetched_at.isoformat()
+                fetched_at = page.fetched_at if fetched_at is None else min(fetched_at, page.fetched_at)
+                url = page.next_url
+                for item in page.items:
                     if (since_day is None or item.date >= since_day) and all(
                         word in normalized(item.title) for word in words
                     ):
@@ -267,7 +307,7 @@ async def query(keyword=None, since=None, limit=10, pages=2):
         items = sorted(matched.values(), key=lambda item: item.date, reverse=True)[:limit]
         return Result(status="ok" if items else "empty", message="已读取公开通知。" if items
                       else "已扫描的教务处通知页面没有匹配标题。",
-                      fetched_at=datetime.now(p.TZ), items=items, pages_scanned=len(visited),
+                      fetched_at=fetched_at, items=items, pages_scanned=len(visited),
                       has_more_pages=url is not None)
     except p.SourceError as error:
         return Result(status=error.status, message=str(error), pages_scanned=len(visited))

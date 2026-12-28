@@ -14,6 +14,7 @@ else:
     fcntl = None
 
 from pydantic import BaseModel
+from .schema import SharedResult
 
 from . import browser, forum_vpn, live
 from .parsers import SourceError, Status, TZ
@@ -100,7 +101,7 @@ class Post(BaseModel):
     truncated: bool = False
 
 
-class ForumResult(BaseModel):
+class ForumResult(SharedResult):
     status: Status
     source: str = SOURCE
     message: str

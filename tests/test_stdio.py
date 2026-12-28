@@ -100,7 +100,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
                         await session.initialize()
                         tools = (await session.list_tools()).tools
-                        self.assertEqual({tool.name for tool in tools}, expected)
+                        self.assertEqual({tool.name for tool in tools if tool.name != "fudan_system_status"}, expected)
 
     async def test_read_only_mail_mode_does_not_register_any_write_tools(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -178,11 +178,14 @@ from fdu_mcp.__main__ import main
                     self.assertEqual((await session.list_resources()).resources, [])
                     self.assertEqual((await session.list_prompts()).prompts, [])
                     listed = await session.list_tools()
-                    self.assertEqual({tool.name for tool in listed.tools},
+                    self.assertEqual({tool.name for tool in listed.tools if tool.name != "fudan_system_status"},
                                      TOOLS.keys() | GRAB_TOOLS | {
                                          "fudan_jw_notices", "fudan_library_occupancy",
                                          "fudan_school_notices"})
                     for tool in listed.tools:
+                        if tool.name == "fudan_system_status":
+                            self.assertTrue(tool.annotations.readOnlyHint)
+                            continue
                         booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
                                                 "fudan_venue_cancel", "fudan_forum_reply",
                                                 "fudan_venue_grab_schedule",
