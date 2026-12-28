@@ -389,13 +389,18 @@ def receipt_appointment(data, area: Area, request: live.LibraryQuery, submitted_
             continue
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=TZ)
-        if (created_at.astimezone(TZ).date().isoformat() != request.day
-                or created_at < submitted_at - timedelta(seconds=2)):
+        if created_at < submitted_at - timedelta(seconds=2):
             continue
+        raw_status = row.get("status")
+        status_code = (
+            str(raw_status).strip() or None
+            if raw_status is not None and not isinstance(raw_status, bool)
+            else None
+        )
         matches.append(Appointment(
             id=ident, location=location, seat=seat, day=request.day,
             start_time=start[:5], end_time=finish[:5], status=label,
-            status_code=str(row.get("status", "")).strip() or None, created_at=created,
+            status_code=status_code, created_at=created,
         ))
     return matches[0] if len(matches) == 1 else None
 
@@ -554,7 +559,7 @@ async def _preview(root, token, request):
     except SourceError as error:
         if error.status != "login_required":
             raise
-    except (TimeoutError, httpx.TransportError):
+    except (TimeoutError, httpx.HTTPError):
         pass  # No write attempted. Fall back to the original browser flow once.
     return None
 

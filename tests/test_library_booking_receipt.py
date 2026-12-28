@@ -99,3 +99,27 @@ class LibraryBookingReceiptTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.booked_seat, "079")
         self.assertIsNotNone(result.appointment)
         self.assertEqual((result.appointment.status, result.appointment.status_code), ("使用中", "3"))
+
+    def test_next_day_booking_receipt_matches_creation_time_and_handles_null_status_code(self):
+        submitted_at = datetime(2026, 12, 28, 22, 18, 48, tzinfo=library.TZ)
+        next_day = "2026-12-29"
+        area = library.Area(id="17", library="示例馆", floor="二层", room="B108阅览室")
+        request = live.LibraryQuery(source="library", day=next_day, area_id="17",
+                                    seat="013", start_time="09:00", end_time="12:00", confirm=True)
+        row = {"id": 61, "nameMerge": "示例馆-二层-B108阅览室", "name": "013",
+               "day": next_day[5:], "start": "09:00:00", "end": "11:59:59",
+               "createTime": "2026-12-28 22:18:49", "status": None, "statusName": "待签到"}
+        stale = {**row, "id": 60, "createTime": "2026-12-28 22:13:00"}
+
+        receipt = library.receipt_appointment({"data": [stale, row]}, area, request, submitted_at)
+        self.assertIsNotNone(receipt)
+        self.assertEqual((receipt.id, receipt.day, receipt.status, receipt.status_code),
+                         ("61", next_day, "待签到", None))
+
+        zero_status = library.receipt_appointment([{**row, "status": 0}], area, request, submitted_at)
+        self.assertIsNotNone(zero_status)
+        self.assertEqual(zero_status.status_code, "0")
+
+        bool_status = library.receipt_appointment([{**row, "status": False}], area, request, submitted_at)
+        self.assertIsNotNone(bool_status)
+        self.assertIsNone(bool_status.status_code)

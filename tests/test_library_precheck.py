@@ -59,6 +59,8 @@ class LibraryPrecheck(unittest.IsolatedAsyncioTestCase):
         if self.failure and not self.browser_calls:
             if self.failure == "timeout":
                 await asyncio.sleep(1)
+            if isinstance(self.failure, Exception):
+                raise self.failure
             return httpx.Response(self.failure)
         data = {
             library.LIST_PATH: {"count": 1, "list": [{"id": 101, "name": "A", "type_name": "普通座位"}]},
@@ -140,6 +142,12 @@ class LibraryPrecheck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await library.query(self.req)).status, "request_failed")
         self.assertEqual(self.browser_calls, 0)
         self.submit.assert_not_awaited()
+
+    async def test_preview_http_decoding_error_falls_back_once(self):
+        self.failure = httpx.DecodingError("corrupt body")
+        self.assertEqual((await library.query(self.req)).status, "ok")
+        self.assertEqual(self.browser_calls, 1)
+        self.submit.assert_awaited_once()
 
     async def test_verification_redirect_stops_flow(self):
         async def redirect(*args, **kwargs):
