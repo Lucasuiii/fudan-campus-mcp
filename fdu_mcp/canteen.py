@@ -1,6 +1,7 @@
 """Read the school's live canteen counts."""
 import asyncio
 import json
+import sys
 import time
 import re
 from contextlib import suppress
@@ -86,6 +87,25 @@ def present(html, campus):
                   available=available, fetched_at=datetime.now(p.TZ))
 
 
+def _session_cookies(values, now):
+    if not isinstance(values, list):
+        return []
+    cookies = []
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        domain = item.get("domain")
+        expires = item.get("expires", -1)
+        if (
+            isinstance(domain, str)
+            and domain.lstrip(".").lower() == "my.fudan.edu.cn"
+            and type(expires) in (int, float)
+            and (expires == -1 or expires > now)
+        ):
+            cookies.append(item)
+    return cookies
+
+
 async def remember(context, root):
     from .forum_vpn import save_private_json
     with suppress(OSError, browser.BrowserError, AttributeError, TypeError, KeyError, ValueError):
@@ -93,9 +113,15 @@ async def remember(context, root):
             values = await context.cookies(URL)
         else:
             values = (await context.request.storage_state())["cookies"]
-        cookies = [c for c in values if c["domain"].lstrip(".") == "my.fudan.edu.cn"]
-        if cookies:
-            save_private_json(root / SESSION, {"cookies": cookies, "time": time.time()})
+        now = time.time()
+        cookies = _session_cookies(values, now)
+        if not cookies:
+            return
+        payload = {"cookies": cookies, "time": now}
+        with suppress(FileNotFoundError):
+            profile = (root / "chromium").stat()
+            payload["profile"] = [profile.st_dev, profile.st_ino]
+        save_private_json(root / SESSION, payload)
 
 
 async def save_from_browser(context, root):
@@ -195,19 +221,39 @@ async def query(operation):
             if not (root / "chromium").exists():
                 raise login_required()
             snapshot = root / SESSION
-            if snapshot.is_file():
+            if snapshot.is_file() and not snapshot.is_symlink():
                 from . import http_session
                 with suppress(OSError, ValueError, KeyError, TypeError, browser.BrowserError, p.SourceError):
-                    saved = json.loads(snapshot.read_text(encoding="utf8"))
-                    if 0 <= time.time() - saved["time"] < 86400:
-                        api = await http_session.new_context(storage_state=saved, scope=("campus", root))
-                        try:
-                            from types import SimpleNamespace
-                            result = present(await browser.get_body(SimpleNamespace(request=api), URL, URL), operation.campus)
-                            credentials.reset_attempt(root, attempt_file=ATTEMPT)
-                            return result
-                        finally:
-                            await api.dispose()
+                    if sys.platform == "win32" or not (snapshot.lstat().st_mode & 0o077):
+                        profile = (root / "chromium").stat()
+                        saved = json.loads(snapshot.read_text(encoding="utf8"))
+                        now = time.time()
+                        saved_time = saved.get("time") if isinstance(saved, dict) else None
+                        cookies = _session_cookies(saved.get("cookies") if isinstance(saved, dict) else None, now)
+                        if (
+                            not isinstance(saved, dict)
+                            or type(saved_time) not in (int, float)
+                            or not (0 <= now - saved_time < 86400)
+                            or saved.get("profile") != [profile.st_dev, profile.st_ino]
+                            or not cookies
+                        ):
+                            snapshot.unlink(missing_ok=True)
+                        else:
+                            api = await http_session.new_context(
+                                storage_state={"cookies": cookies, "origins": []},
+                                scope=("campus", root),
+                            )
+                            try:
+                                from types import SimpleNamespace
+                                result = present(await browser.get_body(SimpleNamespace(request=api), URL, URL), operation.campus)
+                                credentials.reset_attempt(root, attempt_file=ATTEMPT)
+                                return result
+                            except p.SourceError as error:
+                                if error.status == "login_required":
+                                    snapshot.unlink(missing_ok=True)
+                                raise
+                            finally:
+                                await api.dispose()
             return await campus_session.read(root, operation, read, start_direct=True)
     except p.SourceError as error:
         message = str(error)

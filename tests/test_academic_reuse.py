@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -58,16 +60,108 @@ class AcademicReuseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(parsers.SourceError):
             parsers.semester_entries(decoy + data)
 
+    @unittest.skipIf(sys.platform == "win32", "Requires POSIX file modes")
+    def test_direct_session_requires_private_current_profile_and_unexpired_lease(self):
+        with TemporaryDirectory() as temp, patch.object(services, "sys", SimpleNamespace(platform="linux")):
+            root = Path(temp)
+            (root / "chromium").mkdir()
+            browser.save_routes(root, {"jwgl": browser.JWGL})
+            key = (root, *browser.profile_identity(root))
+            cookie = dict(domain=services._JWGL_HOST, name="session", value="fixture", expires=-1)
+            snapshot = services._JwglSession(key, services.monotonic() + 300, [cookie])
+            services._remember_direct(root, snapshot)
+            path = root / "jwgl-direct.json"
+            self.assertEqual(services._restore_direct(root, key).cookies, [cookie])
+            path.chmod(0o644)
+            self.assertIsNone(services._restore_direct(root, key))
+            path.chmod(0o600)
+            browser.save_routes(root, {"jwgl": browser.JWGL})
+            self.assertIsNone(services._restore_direct(root, (root, *browser.profile_identity(root))))
+            with patch.object(services, "time", return_value=services.time() + 301):
+                self.assertIsNone(services._restore_direct(root, key))
+                self.assertFalse(path.exists())
+
     async def test_canteen_http_snapshot_is_origin_scoped(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             client = AsyncMock()
             good = {"domain": "my.fudan.edu.cn", "name": "session", "value": "mock"}
-            client.storage_state.return_value = {"cookies": [good, dict(good, domain="id.fudan.edu.cn")]}
+            expired = {"domain": "my.fudan.edu.cn", "name": "old", "value": "stale", "expires": 1}
+            client.storage_state.return_value = {"cookies": [good, expired, dict(good, domain="id.fudan.edu.cn")]}
             context = SimpleNamespace(request=client)
             with patch.object(browser, "get_body", new_callable=AsyncMock), patch.object(canteen, "present"):
                 await canteen.read(context, root, SimpleNamespace(campus=None), api_only=True)
             self.assertEqual(json.loads((root / canteen.SESSION).read_text())["cookies"], [good])
+
+    async def test_canteen_snapshot_invalidates_on_profile_change_expiry_and_login_required(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "chromium"
+            profile.mkdir()
+            stat = profile.stat()
+            snapshot = root / canteen.SESSION
+            now = time.time()
+            valid_cookie = {"domain": "my.fudan.edu.cn", "name": "sid", "value": "mock", "expires": now + 3600}
+            foreign_cookie = {"domain": "id.fudan.edu.cn", "name": "uis", "value": "other", "expires": now + 3600}
+            expired_cookie = {"domain": "my.fudan.edu.cn", "name": "old", "value": "expired", "expires": now - 10}
+            fallback = canteen.Result(status="empty", message="fallback")
+
+            def write_snapshot(payload):
+                snapshot.write_text(json.dumps(payload), encoding="utf-8")
+                snapshot.chmod(0o600)
+
+            def fake_lock():
+                from contextlib import nullcontext
+                return nullcontext(root)
+
+            with (
+                patch.object(canteen.live, "relay", AsyncMock(return_value=None)),
+                patch.object(browser, "profile_lock", fake_lock),
+                patch.object(canteen.campus_session, "read", AsyncMock(return_value=fallback)) as campus_read,
+            ):
+                # Profile mismatch (or missing profile binding) invalidates snapshot without hitting network.
+                write_snapshot({"cookies": [valid_cookie], "time": now, "profile": [stat.st_dev, stat.st_ino + 1]})
+                with patch.object(http_session, "new_context", AsyncMock()) as new_ctx:
+                    self.assertIs(await canteen.query(SimpleNamespace(campus=None)), fallback)
+                self.assertFalse(snapshot.exists())
+                new_ctx.assert_not_awaited()
+
+                # Expired cookies only invalidate snapshot without hitting network.
+                write_snapshot({"cookies": [expired_cookie], "time": now, "profile": [stat.st_dev, stat.st_ino]})
+                with patch.object(http_session, "new_context", AsyncMock()) as new_ctx:
+                    self.assertIs(await canteen.query(SimpleNamespace(campus=None)), fallback)
+                self.assertFalse(snapshot.exists())
+                new_ctx.assert_not_awaited()
+
+                # Foreign/expired cookies are filtered before building the HTTP context,
+                # and login_required invalidates the persisted snapshot.
+                write_snapshot({
+                    "cookies": [valid_cookie, foreign_cookie, expired_cookie],
+                    "time": now,
+                    "profile": [stat.st_dev, stat.st_ino],
+                })
+                api = SimpleNamespace(dispose=AsyncMock())
+                with (
+                    patch.object(http_session, "new_context", AsyncMock(return_value=api)) as new_ctx,
+                    patch.object(browser, "get_body", AsyncMock(side_effect=browser.login_required())),
+                ):
+                    self.assertIs(await canteen.query(SimpleNamespace(campus=None)), fallback)
+                self.assertEqual(new_ctx.await_args.kwargs["storage_state"], {"cookies": [valid_cookie], "origins": []})
+                api.dispose.assert_awaited_once()
+                self.assertFalse(snapshot.exists())
+                self.assertEqual(campus_read.await_count, 3)
+
+                # Matching snapshot with valid cookie returns directly without campus_session fallback.
+                write_snapshot({"cookies": [valid_cookie], "time": now, "profile": [stat.st_dev, stat.st_ino]})
+                expected = canteen.Result(status="ok", message="live")
+                with (
+                    patch.object(http_session, "new_context", AsyncMock(return_value=api)),
+                    patch.object(browser, "get_body", AsyncMock(return_value="<html></html>")),
+                    patch.object(canteen, "present", return_value=expected),
+                ):
+                    self.assertIs(await canteen.query(SimpleNamespace(campus=None)), expected)
+                self.assertTrue(snapshot.exists())
+                self.assertEqual(campus_read.await_count, 3)
 
     async def test_idle_expiry_is_scoped_and_idle_socket_cap_is_unchanged(self):
         with TemporaryDirectory() as temp:
