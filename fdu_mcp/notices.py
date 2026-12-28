@@ -8,7 +8,7 @@ from datetime import date as CalendarDate, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from pydantic import AwareDatetime, BaseModel, field_validator
 
 from . import browser, credentials, http_session, live, parsers as p, public_cache
@@ -21,6 +21,7 @@ ARTICLE_PATH = re.compile(r"/[a-f0-9]{2}/[a-f0-9]{2}/c[0-9]+a[0-9]+/page\.(?:htm
 FILE_PATH = re.compile(r"/_upload/article/files/[^?]+\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|wps)\Z", re.I)
 LOGIN_ATTEMPT = "notices-login.pending"
 BODY_LIMIT = 20000
+LIST_CLASSES = re.compile(r"(?:^|\s)(?:wp_article_list_table|next)(?:\s|$)")
 
 
 class Notice(BaseModel):
@@ -72,13 +73,16 @@ def public_url(href):
 
 
 def parse_page(body):
-    soup = BeautifulSoup(body, "html.parser")
+    soup = BeautifulSoup(body, "html.parser", parse_only=SoupStrainer(class_=LIST_CLASSES))
     table = soup.select_one(".wp_article_list_table")
     if table is None:
         raise p.changed("教务处网站未返回预期的通知列表。")
     notices = []
-    for cell in table.select("td.ti"):
-        link = cell.parent.select_one("a[href]")
+    cells = table.find_all("td", class_="ti")
+    if not cells:
+        raise p.changed("教务处通知列表中缺少发布日期字段。")
+    for cell in cells:
+        link = cell.parent.find("a", href=True)
         title = p.text(link)
         if not title:
             raise p.changed("教务处通知缺少标题。")
@@ -92,8 +96,6 @@ def parse_page(body):
         except ValueError:
             raise p.changed("教务处通知的发布日期格式已变化。") from None
         notices.append(Notice(date=posted, title=title, url=url))
-    if not table.select_one("td.ti"):
-        raise p.changed("教务处通知列表中缺少发布日期字段。")
     next_link = soup.select_one("a.next[href]")
     next_url = public_url(next_link["href"]) if next_link else None
     if next_url and (not LIST_PATH.fullmatch(urlsplit(next_url).path) or urlsplit(next_url).query):

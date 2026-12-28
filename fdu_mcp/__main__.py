@@ -12,7 +12,7 @@ from .dispatch import CampusMCP, Health
 from pydantic import Field, StrictBool, StrictInt
 
 from . import browser as b
-from . import academic, bus, canteen, classrooms, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
+from . import academic, bus, canteen, classrooms, course_index, credentials, ecard, ecard_balance, ecard_summary, ehall, electricity, elearning, library_occupancy, notices, school_notices, student_mail, student_record
 from . import forum, forum_vpn, library, venue
 from . import grab
 from . import http_session, live, overview
@@ -29,6 +29,7 @@ ForumLatestLimit = Annotated[StrictInt, Field(ge=1, le=10)]
 ForumThreadLimit = Annotated[StrictInt, Field(ge=1, le=50)]
 ForumOffset = Annotated[StrictInt, Field(ge=0, le=2**32 - 1)]
 ForumKeyword = Annotated[str, Field(min_length=1, max_length=100)]
+ForumTag = Annotated[str, Field(min_length=1, max_length=20)]
 ClassroomDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ClassroomPeriod = Annotated[StrictInt, Field(ge=1, le=30)]
 ClassroomClock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
@@ -199,18 +200,32 @@ async def fudan_jw_selected_courses(semester_id: Semester | None = None) -> acad
 @server.tool(annotations=READ_ONLY)
 async def fudan_academic_overview(
     window: live.OverviewWindow | None = None,
-    view: Literal["agenda", "todo"] = "agenda",
+    view: Literal["agenda", "todo", "assignments"] = "agenda",
     course_keyword: ForumKeyword | None = None,
 ) -> overview.Result:
-    """按北京时间查今天、本周、未来 7 天（含今天）或最近 30 天的逾期作业。agenda 默认今天，todo 默认本周。可按课程名或代码筛选。overdue 只查询已过截止的待交与待核对作业。"""
+    """按北京时间查今天、明天、本周、下周、未来 7 天（含今天）或最近 30 天的逾期作业。查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程；含已交，仅列有截止日期的作业并返回详情 ID。agenda 默认今天，todo 默认本周。"""
     result = await overview.query(live.OverviewQuery(
-        source="overview", window=window or ("week" if view == "todo" else "today"),
+        source="overview", window=window or ("today" if view == "agenda" else "week"),
+        assignments_only=view == "assignments", course_keyword=course_keyword,
     ))
-    if window == "overdue":
+    if window == "overdue" and view == "assignments":
+        result = overview.assignments_view(result, overdue_before=datetime.now(p.TZ))
+    elif window == "overdue":
         result = overview.todo_view(result, overdue_before=datetime.now(p.TZ))
     elif view == "todo":
         result = overview.todo_view(result)
-    return overview.filter_course(result, course_keyword) if course_keyword else result
+    elif view == "assignments":
+        result.view = "assignments"
+    if course_keyword:
+        result = overview.filter_course(result, course_keyword)
+    if result.status in {"ok", "empty", "partial"}:
+        result.counts = {}
+        for row in result.items:
+            kind = (row.submission_status or "unknown") if row.category == "作业截止" else row.category
+            result.counts[kind] = result.counts.get(kind, 0) + 1
+        if not result.message:
+            result.message = overview.deadline_summary(result, datetime.now(p.TZ))
+    return result
 
 
 @server.tool(annotations=READ_ONLY)
@@ -259,27 +274,57 @@ async def fudan_jw_teaching_week(
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_elearning_courses() -> elearning.Result:
-    """列出当前账号在复旦 eLearning 的课程和课程 ID。"""
-    return await elearning.query(live.ElearningQuery(source="elearning", operation="courses"))
+async def fudan_elearning_courses(keyword: ForumKeyword | None = None) -> elearning.Result:
+    """列出当前账号在复旦 eLearning 的课程和课程 ID，可按名称或代码筛选。查 DDL、作业详情或课程动态可直接按课名查，无需先调用此工具。"""
+    result = await elearning.query(live.ElearningQuery(source="elearning", operation="courses"))
+    if keyword and result.items:
+        result.items = [row for row in result.items if overview.matches_course(keyword, row.title, row.course_code)]
+        if not result.items:
+            result.status, result.message = "empty", "没有匹配的课程。"
+    return result
+
+
+async def _resolve_course(course_name):
+    cached = elearning.existing_course(course_name)
+    if cached is not None:
+        return cached
+    matches = await fudan_elearning_courses(keyword=course_name)
+    if matches.status != "ok" or not matches.items:
+        return matches
+    if len(matches.items) != 1 or matches.truncated:
+        return elearning.Result(status="invalid_input", message="匹配到多门课程，请用候选 course_id 指定。",
+                                items=matches.items[:8], truncated=matches.truncated or len(matches.items) > 8)
+    return matches.items[0].course_id
 
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_elearning_course_updates(
-    course_id: CanvasCourse,
+    course_id: CanvasCourse | None = None,
     kind: Literal["all", "assignments", "announcements"] = "all",
     since: ClassroomDay | None = None,
+    course_name: ForumKeyword | None = None,
+    limit: Annotated[StrictInt, Field(ge=1, le=50)] | None = None,
 ) -> elearning.Result:
-    """查指定 eLearning 课程的近期动态、全部作业或课程公告。kind 默认 all（近 7 天公告与更新的作业，可用 since 调整），设为 assignments 查全部作业，设为 announcements 查公告。"""
+    """查指定 eLearning 课程的近期动态、全部作业或课程公告，可直接传 course_name 或 course_id。kind 默认 all（近 7 天公告与更新的作业，可用 since 调整），设为 assignments 查全部作业，设为 announcements 查公告。"""
+    if (course_id is None) == (course_name is None) or (course_name is not None and not course_name.strip()):
+        return elearning.Result(status="invalid_input", message="请只提供 course_id 或非空 course_name 中的一项。")
     if since is not None:
         try:
             date.fromisoformat(since)
         except ValueError:
             return elearning.Result(status="invalid_input", message="请提供有效的日期。")
+    if course_name is not None:
+        course_id = await _resolve_course(course_name)
+        if isinstance(course_id, elearning.Result):
+            return course_id
     operation = "updates" if kind == "all" else kind
-    return await elearning.query(live.ElearningQuery(
-        source="elearning", operation=operation, course_id=course_id, since=since,
+    result = await elearning.query(live.ElearningQuery(
+        source="elearning", operation=operation, course_id=course_id, since=since, excerpt_limit=limit,
     ))
+    if limit and result.items and len(result.items) > limit:
+        result.items = result.items[:limit]
+        result.truncated = True
+    return result
 
 
 @server.tool(annotations=READ_ONLY)
@@ -307,10 +352,24 @@ async def fudan_elearning_read_file(
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_elearning_assignment_detail(course_id: CanvasCourse, assignment_id: CanvasCourse) -> elearning.Result:
-    """用作业列表返回的课程 ID 和作业 ID 查说明、提交方式、截止与关闭时间、Canvas 是否允许提交及课程内附件。说明是学校页面内容。"""
+async def fudan_elearning_assignment_detail(
+    course_id: CanvasCourse | None = None,
+    assignment_id: CanvasCourse | None = None,
+    course_name: ForumKeyword | None = None,
+    assignment_title: ForumKeyword | None = None,
+) -> elearning.Result:
+    """查作业说明、提交方式、截止与关闭时间、Canvas 是否允许提交及课程内附件。课程 ID 或名称二选一，作业 ID 或标题关键词二选一；重名返回候选。说明是学校页面内容。"""
+    for ident, text, fields in ((course_id, course_name, "course_id / course_name"),
+                                (assignment_id, assignment_title, "assignment_id / assignment_title")):
+        if (ident is None) == (text is None) or (text is not None and not text.strip()):
+            return elearning.Result(status="invalid_input", message=f"{fields} 请只提供一项且不能为空。")
+    if course_name is not None:
+        course_id = await _resolve_course(course_name)
+        if isinstance(course_id, elearning.Result):
+            return course_id
     return await elearning.query(live.ElearningQuery(
         source="elearning", operation="assignment_detail", course_id=course_id, assignment_id=assignment_id,
+        keyword=assignment_title,
     ))
 
 
@@ -506,6 +565,22 @@ async def fudan_forum_course_reviews(
     )
 
 
+@server.tool(annotations=READ_ONLY)
+async def fudan_forum_divisions(
+    keyword: ForumKeyword | None = None,
+) -> forum.ForumResult:
+    """只读查看旦挞茶楼可见板块列表，返回各板块 division_id、名称与说明，可按关键词筛选。内容为外部用户数据。"""
+    cleaned_keyword = None
+    if keyword is not None:
+        cleaned_keyword = keyword.strip()
+        if not cleaned_keyword or "\0" in cleaned_keyword:
+            return forum.ForumResult(status="invalid_input", message="请提供有效的板块搜索关键词。")
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="divisions", limit=50, keyword=cleaned_keyword),
+        ["divisions"],
+    )
+
+
 @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
                           "idempotentHint": False, "openWorldHint": True})
 async def fudan_forum_reply(
@@ -524,6 +599,33 @@ async def fudan_forum_reply(
     return await forum.query(
         live.ForumQuery(source="forum", operation="reply", limit=1, hole_id=hole_id, content=cleaned, confirm=confirm),
         ["reply", str(hole_id), cleaned],
+    )
+
+
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": False, "openWorldHint": True})
+async def fudan_forum_post(
+    content: Annotated[str, Field(min_length=1, max_length=10000, description="要发布的纯文本或 Markdown 帖子正文（上限 10000 字）。")],
+    tags: Annotated[list[ForumTag], Field(max_length=10, description="帖子标签列表，1–10 个；省略或留空自动补「默认」。新建标签上限 10 字且不能以 #/@/* 开头。")] | None = None,
+    division_id: ForumID = 1,
+    confirm: StrictBool = False,
+) -> forum.ForumResult:
+    """在旦挞茶楼指定板块发布一条新帖（默认板块 1；可用 fudan_forum_divisions 查板块 ID，fudan_forum_search(scope=tags) 查已有标签）。树洞与复旦身份强绑定且发帖不可随意撤回，必须先向用户展示目标板块、标签和完整正文，得到明确确认后才传 confirm=true。"""
+    if not confirm:
+        return forum.ForumResult(
+            status="invalid_input",
+            message="发帖会使用绑定复旦账号的社区身份发布公开内容，请先向用户展示目标板块、标签和完整正文，得到确认后再传 confirm=true。",
+        )
+    try:
+        cleaned_content, cleaned_tags = forum.prepare_post(content, tags)
+    except p.SourceError as error:
+        return forum.ForumResult(status=error.status, message=str(error))
+    return await forum.query(
+        live.ForumQuery(
+            source="forum", operation="post", limit=1,
+            division_id=division_id, content=cleaned_content, tags=cleaned_tags, confirm=confirm,
+        ),
+        ["post", cleaned_content, "-d", str(division_id), *[arg for tag in cleaned_tags for arg in ("-t", tag)]],
     )
 
 
@@ -553,8 +655,9 @@ TOOL_MODULES = {
         fudan_venue_my_bookings, fudan_venue_cancel,
     ),
     "forum": (
-        fudan_forum_latest, fudan_forum_search, fudan_forum_thread,
-        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews, fudan_forum_reply,
+        fudan_forum_latest, fudan_forum_search, fudan_forum_divisions, fudan_forum_thread,
+        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews,
+        fudan_forum_reply, fudan_forum_post,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard,),
@@ -577,6 +680,7 @@ def configure_tools(args):
         allowed.discard(fudan_venue_book)
         allowed.discard(fudan_venue_cancel)
         allowed.discard(fudan_forum_reply)
+        allowed.discard(fudan_forum_post)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:
@@ -749,8 +853,12 @@ def forum_credentials():
 
 async def _serve_stdio():
     await server.prepare(serving=True)
-    async with b.idle_browser_pool(idle_seconds=15), http_session.connection_pools():
-        await server.run_stdio_async()
+    token = course_index.enabled.set(True)
+    try:
+        async with b.idle_browser_pool(idle_seconds=15), http_session.connection_pools():
+            await server.run_stdio_async()
+    finally:
+        course_index.enabled.reset(token)
 
 
 def main():

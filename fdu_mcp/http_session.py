@@ -189,6 +189,12 @@ class Client:
     async def storage_state(self) -> dict:
         return {"cookies": [_cookie_dict(c) for c in self._client.cookies.jar], "origins": []}
 
+    def replace_cookies(self, cookies):
+        jar = CookieJar()
+        for item in cookies:
+            jar.set_cookie(_build_cookie(item))
+        self._client.cookies = jar
+
     async def dispose(self) -> None:
         await self._client.aclose()
 

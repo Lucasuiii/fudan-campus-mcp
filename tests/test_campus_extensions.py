@@ -58,6 +58,15 @@ class CampusExtensionsTest(unittest.TestCase):
         matched = ehall.filter_ehall_apps(apps, keyword="体测")
         self.assertEqual((len(matched), matched[0].department), (1, "体育教学部"))
 
+    def test_school_notices_multiple_anchors_and_shared_parent(self):
+        html = """<ul><li><a href="/a">测试通知一</a><a href="/a">同一个地址</a>2026-04-01</li>
+        <li><a href="/b">测试通知二</a><a href="/c">不同地址三</a>2026-04-02</li>
+        <li><a href="/d">缺少日期项</a></li></ul>
+        <div><div><a href="/e">外层日期项</a></div>2026-04-03</div>"""
+        items = school_notices.parse_notice_list(html, "https://gs.fudan.edu.cn/list.htm")
+        self.assertEqual([(i.title, i.date) for i in items], [
+            ("外层日期项", "2026-04-03"), ("测试通知一", "2026-04-01")])
+
     def test_school_notices_sources_and_parsing(self):
         self.assertEqual(school_notices.find_source("未来信息").id, "fit")
         self.assertEqual(school_notices.find_source("研院").id, "gs")

@@ -1,9 +1,11 @@
 """Read the school's Canvas with the deployment's own UIS session."""
 import asyncio
+import heapq
 import json
 import re
 import shutil
 import tempfile
+import unicodedata
 from pathlib import Path
 from contextlib import suppress
 from datetime import date, datetime, timedelta
@@ -12,10 +14,10 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from .schema import SharedResult
 
-from . import browser, credentials, http_session, live
+from . import browser, course_index, credentials, http_session, live
 from .forum_vpn import save_private_json
 from .parsers import SourceError, SourceReport, Status, TZ, changed
 
@@ -28,6 +30,7 @@ IDENTIFIER = re.compile(r"[1-9][0-9]{0,17}\Z")
 NEXT_LINK = re.compile(r'<([^>]+)>;\s*rel="?next"?(?:\s*[,;]|\s*$)', re.I)
 MATERIAL_LINK = re.compile(r"/(?:courses/([1-9][0-9]{0,17})/)?files/([1-9][0-9]{0,17})(?:/(?:preview|download))?/?\Z")
 ANNOUNCEMENT_BUDGET = 4
+CALENDAR_BATCH = 10
 PDF_STORAGE_HOST = "elearning.obs.fudan.edu.cn"
 PDF_MAX_BYTES = 5 * 1024 * 1024
 PDF_PAGE_CHARS = 4000
@@ -75,6 +78,7 @@ class FilePage(BaseModel):
 
 
 class Result(SharedResult):
+    _assignment_refs: tuple | None = PrivateAttr(default=None)
     status: Status | Literal["partial"]
     message: str
     source: str = "复旦 eLearning"
@@ -85,6 +89,14 @@ class Result(SharedResult):
     page: int | None = None
     has_more_pages: bool | None = None
     file_pages: list[FilePage] | None = None
+
+
+class AccessDenied(SourceError):
+    """Explicit denial is not a signal to retry with different parameters."""
+
+
+class RateLimited(SourceError):
+    """Do not start more course requests after the server throttles this query."""
 
 
 def login_required():
@@ -129,9 +141,15 @@ async def fetch_json(request, url):
             with suppress(ValueError):
                 data = await response.json()
                 if _is_permission_denied_401(data):
-                    raise SourceError("unsupported", "该课程未向当前账号开放此内容。")
+                    raise AccessDenied("unsupported", "该课程未向当前账号开放此内容。")
             raise login_required()
-        if status in {403, 404}:
+        if status == 429:
+            raise RateLimited("request_failed", "eLearning 正在限流（HTTP 429），请稍后再查。")
+        if status == 403:
+            raise AccessDenied("unsupported", "该课程或接口对当前账号不可用。")
+        if status in {400, 422} and "assignment_ids%5B%5D=" in url:
+            raise SourceError("unsupported", "该课程不支持按作业编号筛选。")
+        if status == 404:
             raise SourceError("unsupported", "该课程或接口对当前账号不可用。")
         if status != 200:
             raise SourceError("request_failed", f"eLearning 返回 HTTP {status}。")
@@ -145,10 +163,10 @@ async def fetch_json(request, url):
         await response.dispose()
 
 
-async def rows(request, path, params):
+async def iter_rows(request, path, params):
+    """Validate and release one page at a time, with no lookahead requests."""
     url = f"{ORIGIN}{path}?{urlencode([*params, ('per_page', 100)])}"
     seen = set()
-    result = []
     for _ in range(15):
         if not trusted(url, path) or url in seen:
             raise changed("eLearning 返回了异常分页链接。")
@@ -156,21 +174,27 @@ async def rows(request, path, params):
         payload, links = await fetch_json(request, url)
         if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
             raise changed("eLearning 未返回预期的列表。")
-        result.extend(payload)
+        for row in payload:
+            yield row
+        del payload
         next_link = NEXT_LINK.search(links)
         if not next_link:
-            return result
+            return
         url = urljoin(url, next_link[1])
     raise SourceError("request_failed", "eLearning 查询超过可读取的分页数。")
 
 
+async def rows(request, path, params):
+    return [row async for row in iter_rows(request, path, params)]
+
+
 async def calendar_assignment_courses(request, course_ids, start, end):
-    """Use the current user's calendar to find courses with dated assignments."""
-    found = set()
+    """Index assignment IDs and due times by course, without trusting calendar submissions."""
+    found = {}
     # Canvas accepts at most ten contexts. Pad date-only filters for the
     # site's calendar timezone and apply the Beijing date filter locally.
-    for offset in range(0, len(course_ids), 10):
-        batch = set(course_ids[offset:offset + 10])
+    for offset in range(0, len(course_ids), CALENDAR_BATCH):
+        batch = set(course_ids[offset:offset + CALENDAR_BATCH])
         params = [
             ("type", "assignment"),
             ("start_date", (start - timedelta(days=1)).isoformat()),
@@ -191,8 +215,31 @@ async def calendar_assignment_courses(request, course_ids, start, end):
             if due is None or displayed is None or due != displayed:
                 raise changed("eLearning 日历与作业的截止时间不一致。")
             if start <= due.date() <= end:
-                found.add(course)
+                ident = str(assignment["id"])
+                times = found.setdefault(course, {})
+                if times.setdefault(ident, due) != due:
+                    raise changed("同一份作业在日历中出现了不同的截止时间。")
     return found
+
+
+async def deadline_items(request, operation, expected):
+    """Filter a small calendar match on Canvas; verify against the live assignment API."""
+    course = operation.course_id
+    if expected and len(expected) <= 20:
+        params = [("include[]", "submission"), *(("assignment_ids[]", ident) for ident in sorted(expected))]
+        try:
+            data = await rows(request, f"/api/v1/courses/{course}/assignments", params)
+            if all(row.get("course_id") is None or str(row["course_id"]) == course for row in data):
+                items = [parse_item(row, "assignments", course) for row in data]
+                actual = {item.id: item.due_at for item in items}
+                # Older installations can ignore the filter and return a full page.
+                if len(actual) == len(items) and all(actual.get(k) == v for k, v in expected.items()):
+                    return items
+        except SourceError as error:
+            if isinstance(error, AccessDenied) or error.status not in {"unsupported", "structure_changed"}:
+                raise
+    result = await read(request, operation)
+    return result.items or []
 
 
 def timestamp(value):
@@ -227,7 +274,11 @@ def submission_status(row) -> SubmissionStatus:
     return "unknown"
 
 
-def parse_item(row, operation, course_id):
+def announcement_excerpt(body):
+    return BeautifulSoup(body, "html.parser").get_text(" ", strip=True)[:600] if isinstance(body, str) else None
+
+
+def parse_item(row, operation, course_id, *, extract=True):
     item_id = str(row.get("id", ""))
     title = row.get("title" if operation == "announcements" else "name")
     if not IDENTIFIER.fullmatch(item_id) or not isinstance(title, str) or not title.strip():
@@ -241,13 +292,14 @@ def parse_item(row, operation, course_id):
     else:
         supplied_url = ORIGIN + urlsplit(supplied_url).path
     if operation == "assignments":
+        if row.get("course_id") is not None and str(row["course_id"]) != course_id:
+            raise changed("eLearning 返回了其他课程的作业。")
         return Item(id=item_id, course_id=course_id, title=title, url=supplied_url,
                     due_at=timestamp(row.get("due_at")), submission_status=submission_status(row),
                     kind="assignment", updated_at=timestamp(row.get("updated_at")))
     if row.get("context_code") != f"course_{course_id}":
         raise changed("eLearning 公告返回了意外的课程编号。")
-    body = row.get("message")
-    excerpt = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)[:600] if isinstance(body, str) else None
+    excerpt = announcement_excerpt(row.get("message")) if extract else None
     return Item(id=item_id, course_id=course_id, title=title, url=supplied_url,
                 posted_at=timestamp(row.get("posted_at")), excerpt=excerpt, kind="announcement")
 
@@ -272,7 +324,11 @@ async def course_module_files(request, operation, keyword: str | None) -> Result
     seen: set[str] = set()
     needle = keyword.casefold() if keyword else None
 
+    start = (operation.page - 1) * operation.size
+    stop = start + operation.size
     for module in modules:
+        if len(seen) > stop:
+            break
         if module.get("published") is False:
             continue
         module_name = module.get("name")
@@ -301,6 +357,10 @@ async def course_module_files(request, operation, keyword: str | None) -> Result
             ):
                 continue
             seen.add(file_id)
+            if len(seen) > stop:
+                break
+            if len(seen) <= start:
+                continue
             collected.append(Item(
                 id=file_id,
                 course_id=course_id,
@@ -310,9 +370,8 @@ async def course_module_files(request, operation, keyword: str | None) -> Result
                 kind="file",
             ))
 
-    start = (operation.page - 1) * operation.size
-    page_items = collected[start:start + operation.size]
-    has_more = start + operation.size < len(collected)
+    page_items = collected
+    has_more = len(seen) > stop
     return Result(
         status="ok" if page_items else "empty",
         message="该课程未直接开放文件目录，已从课程单元（Modules）读取课件列表。" if page_items else "此页没有可见的匹配课件。",
@@ -476,6 +535,26 @@ async def read_course_file(request, operation):
 
 async def assignment_detail(request, operation):
     course, ident = operation.course_id, operation.assignment_id
+    if ident is None and operation.keyword:
+        def normalize(text):
+            return unicodedata.normalize("NFKC", text).casefold().strip()
+
+        key = normalize(operation.keyword)
+        if not key:
+            raise SourceError("invalid_input", "请提供非空作业标题。")
+        matches = []
+        async for row in iter_rows(request, f"/api/v1/courses/{course}/assignments", [("include[]", "submission")]):
+            item = parse_item(row, "assignments", course)
+            if key in normalize(item.title):
+                matches.append(item)
+                if len(matches) > 8:
+                    break
+        if not matches:
+            return Result(status="empty", message="本课程没有匹配的作业。", items=[], fetched_at=datetime.now(TZ))
+        if len(matches) != 1:
+            return Result(status="invalid_input", message="匹配多项，请用候选作业的 id 作为 assignment_id。",
+                          items=matches[:8], truncated=len(matches) > 8)
+        ident = matches[0].id
     if ident is None:
         raise SourceError("invalid_input", "请先通过作业列表获取作业 ID。")
     resource = f"{ORIGIN}/courses/{course}/assignments/{ident}"
@@ -523,10 +602,19 @@ async def course_updates(request, operation):
     except ValueError:
         raise SourceError("invalid_input", "请提供有效的起始日期。") from None
 
+    refs = None
+
     async def source(kind, label):
+        nonlocal refs
         try:
             async with asyncio.timeout(ANNOUNCEMENT_BUDGET if kind == "announcements" else None):
-                result = await read(request, operation.model_copy(update={"operation": kind, "since": since.isoformat()}))
+                result = await read(request, operation.model_copy(update={
+                    "operation": kind, "since": since.isoformat(), "excerpt_limit": operation.excerpt_limit or 50,
+                }))
+            # The Assignments source is complete here. The visible time window
+            # alone cannot establish uniqueness for a later title lookup.
+            if kind == "assignments" and result.status == "ok" and not result.truncated and course_index.enabled.get():
+                refs = course_index.assignment_refs(operation.course_id, result.items)
             items = [item for item in result.items or [] if (stamp := item.updated_at or item.posted_at)
                      and stamp.date() >= since]
             return items, SourceReport(source=label, status="ok" if items else "empty",
@@ -548,8 +636,39 @@ async def course_updates(request, operation):
         "partial" if available else reports[0].status
     )
     message = f"已检查 {since.isoformat()} 起的公告发布和作业更新。" if available else "课程公告和作业暂无法读取。"
-    return Result(status=status, message=message, fetched_at=datetime.now(TZ) if available else None,
-                  items=items[:50] if available else None, sources=reports, truncated=len(items) > 50)
+    result = Result(status=status, message=message, fetched_at=datetime.now(TZ) if available else None,
+                    items=items[:50] if available else None, sources=reports, truncated=len(items) > 50)
+    result._assignment_refs = refs
+    return result
+
+
+async def _announcement_items(stream, course, limit):
+    """Preserve order on ties, retaining only bodies which can still be returned."""
+    items, bodies = [], []
+
+    async def render():
+        if bodies:
+            excerpts = await asyncio.to_thread(lambda: [announcement_excerpt(body) for _, _, body in bodies])
+            for (_, item, _), excerpt in zip(bodies, excerpts):
+                item.excerpt = excerpt
+            bodies.clear()
+
+    async for row in stream:
+        item = parse_item(row, "announcements", course, extract=False)
+        key = (item.posted_at is not None, item.posted_at, -len(items))
+        items.append(item)
+        candidate = (key, item, row.get("message"))
+        if limit is None:
+            bodies.append(candidate)
+            if len(bodies) == 100:
+                await render()
+        elif len(bodies) < limit:
+            heapq.heappush(bodies, candidate)
+        else:
+            heapq.heappushpop(bodies, candidate)
+    await render()
+    items.sort(key=lambda item: (item.posted_at is not None, item.posted_at), reverse=True)
+    return items
 
 
 async def read(request, operation: live.ElearningQuery):
@@ -573,12 +692,13 @@ async def read(request, operation: live.ElearningQuery):
         path, params = "/api/v1/announcements", [("context_codes[]", f"course_{course}")]
         if operation.since:
             params.append(("start_date", operation.since))
-    data = await rows(request, path, params)
-    items = [parse_item(row, kind, course) for row in data]
+    stream = iter_rows(request, path, params)
+    if kind == "announcements":
+        items = await _announcement_items(stream, course, operation.excerpt_limit)
+    else:
+        items = [parse_item(row, kind, course) async for row in stream]
     if kind == "assignments":
         items.sort(key=lambda item: (item.due_at is None, item.due_at))
-    elif kind == "announcements":
-        items.sort(key=lambda item: (item.posted_at is not None, item.posted_at), reverse=True)
     return Result(status="ok" if items else "empty", message="查询成功。" if items else "此范围没有数据。",
                   items=items, fetched_at=datetime.now(TZ))
 
@@ -586,6 +706,58 @@ async def read(request, operation: live.ElearningQuery):
 def canvas_cookies(cookies):
     return [cookie for cookie in cookies
             if isinstance(cookie, dict) and str(cookie.get("domain", "")).lstrip(".") == HOST]
+
+
+def rotate_snapshot(path, owner, cookies):
+    """Caller has verified a live response and holds the profile lock."""
+    state = {"cookies": cookies, "origins": []}
+    save_private_json(path, state)
+    if owner is not None:
+        course_index.rotate(owner, course_index.key(path.parent, json.dumps(state).encode()))
+
+
+def existing_course(name):
+    if not course_index.enabled.get():
+        return None
+    root = browser.state_dir()
+    if (root / live.SOCKET_NAME).exists() or (root / live.TCP_META_NAME).exists():
+        return None
+    try:
+        snapshot = (root / SESSION_FILE).read_bytes()
+    except OSError:
+        return None
+    courses = course_index.lookup(course_index.key(root, snapshot))
+    matches = [c.course_id for c in courses if course_index.matches(name, c.title, c.course_code)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _index_result(owner, operation, result):
+    complete = result.status == "ok" and not result.truncated
+    if operation.operation == "courses":
+        course_index.remember(owner, result.items if complete else None)
+    elif operation.operation == "assignments":
+        course_index.remember_assignments(owner, operation.course_id, result.items if complete else None)
+    elif operation.operation == "updates":
+        course_index.remember_refs(owner, operation.course_id, result._assignment_refs)
+        result._assignment_refs = None
+
+
+async def _read_saved(request, owner, operation):
+    if operation.operation == "assignment_detail" and operation.assignment_id is None and operation.keyword:
+        ref = course_index.assignment(owner, operation.course_id, operation.keyword)
+        if ref:
+            ident, title = ref
+            direct = operation.model_copy(update={"assignment_id": ident, "keyword": None})
+            try:
+                detail = await read(request, direct)
+            except SourceError as error:
+                if isinstance(error, AccessDenied) or error.status != "unsupported":
+                    raise
+            else:
+                if detail.items and detail.items[0].title == title:
+                    return detail
+            course_index.clear_assignments(owner)
+    return await read(request, operation)
 
 
 async def save_session(context, root):
@@ -651,19 +823,28 @@ async def query(operation):
                 path = root / SESSION_FILE
                 if path.exists():
                     try:
-                        snapshot = json.loads(path.read_text(encoding="utf-8"))
+                        original = path.read_bytes()
+                        owner = course_index.key(root, original)
+                        snapshot = json.loads(original)
                         state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
                         request = await http_session.new_context(storage_state=state, scope=("elearning", root))
                         try:
-                            result = await read(request, operation)
+                            result = await _read_saved(request, owner, operation)
+                            if not path.exists() or path.read_bytes() != original:
+                                course_index.forget(owner)
+                                return Result(status="login_required", message="会话已更换，请重新查询。")
+                            _index_result(owner, operation, result)
                             state = await request.storage_state()
-                            save_private_json(path, {"cookies": canvas_cookies(state["cookies"]), "origins": []})
+                            updated = canvas_cookies(state["cookies"])
+                            if updated and updated != snapshot.get("cookies"):
+                                rotate_snapshot(path, owner, updated)
                             return result
                         finally:
                             await request.dispose()
                     except SourceError as error:
                         if error.status != "login_required":
                             raise
+                        course_index.forget(owner)
                         path.unlink(missing_ok=True)
                 async with browser.browser(root) as context:
                     return await in_browser(context, root, operation)

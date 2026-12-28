@@ -154,12 +154,14 @@ async def _authenticate(client, account, marker):
     verified = await client.get(TIMETABLE)
     if verified.status_code != 200 or browser.auth_html(verified.text):
         raise browser.login_required()
-    parsers.semester(verified.text)
+    terms = parsers.semester_entries(verified.text)
+    parsers.resolve_semester(*terms)
     cookies = school_cookies(client)
     if not cookies:
         raise browser.login_required()
     marker.unlink(missing_ok=True)
-    return cookies
+    # Only the reader that requested this login may consume the parsed terms.
+    return cookies, terms
 
 
 async def establish(root, client):

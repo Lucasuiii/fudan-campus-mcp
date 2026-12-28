@@ -7,7 +7,7 @@ import secrets
 import sys
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_serializer, model_validator
 
 from . import parsers as p
 
@@ -32,7 +32,7 @@ class ForumQuery(BaseModel):
 
     source: Literal["forum"]
     operation: Literal[
-        "latest", "search", "view", "tags", "messages", "reply", "courses",
+        "latest", "search", "view", "tags", "divisions", "messages", "reply", "post", "courses",
         "favorites", "subscriptions", "my_holes", "my_floors",
     ]
     limit: StrictInt = Field(default=10, ge=1, le=50)
@@ -41,17 +41,26 @@ class ForumQuery(BaseModel):
     offset: StrictInt = Field(default=0, ge=0, le=2**32 - 1)
     keyword: str | None = Field(default=None, min_length=1, max_length=100)
     tag: str | None = Field(default=None, min_length=1, max_length=100)
+    tags: list[str] | None = Field(default=None, max_length=10)
     unread_only: bool = True
     content: str | None = Field(default=None, min_length=1, max_length=10000)
     confirm: bool = False
     course_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
     group_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
 
+    @model_serializer(mode="wrap")
+    def serialize_request(self, handler):
+        # Older login processes reject unknown fields even when set to defaults.
+        data = handler(self)
+        if self.tags is None:
+            data.pop("tags", None)
+        return data
+
     @model_validator(mode="after")
     def validate_limit(self):
         maximum = {
-            "latest": 10, "search": 20, "tags": 20, "messages": 50,
-            "courses": 20, "reply": 1, "view": 50,
+            "latest": 10, "search": 20, "tags": 20, "divisions": 50, "messages": 50,
+            "courses": 20, "reply": 1, "post": 1, "view": 50,
             "favorites": 50, "subscriptions": 50, "my_holes": 50, "my_floors": 50,
         }[self.operation]
         if self.limit > maximum:
@@ -108,6 +117,8 @@ class ElearningQuery(BaseModel):
 
     source: Literal["elearning"]
     operation: Literal["courses", "assignments", "announcements", "updates", "files", "assignment_detail", "read_file"]
+    # Local rendering hint. Older browser relays keep their original wire format.
+    excerpt_limit: StrictInt | None = Field(default=None, ge=1, le=50, exclude=True)
     course_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
     since: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     assignment_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
@@ -132,7 +143,7 @@ class AcademicQuery(BaseModel):
     day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
-OverviewWindow = Literal["today", "week", "next_7_days", "overdue"]
+OverviewWindow = Literal["today", "tomorrow", "week", "next_week", "next_7_days", "overdue"]
 
 
 class OverviewQuery(BaseModel):
@@ -140,6 +151,18 @@ class OverviewQuery(BaseModel):
 
     source: Literal["overview"]
     window: OverviewWindow
+    assignments_only: bool = False
+    course_keyword: str | None = Field(default=None, max_length=100)
+
+    @model_serializer(mode="wrap")
+    def serialize_request(self, handler):
+        # Older login processes reject unknown fields even when set to defaults.
+        data = handler(self)
+        if not self.assignments_only:
+            data.pop("assignments_only", None)
+        if self.course_keyword is None:
+            data.pop("course_keyword", None)
+        return data
 
 
 class CanteenQuery(BaseModel):
@@ -260,7 +283,7 @@ async def serve(root: Path, read):
                     await writer.wait_closed()
 
         meta_path.unlink(missing_ok=True)
-        server = await asyncio.start_server(handle_tcp, host="127.0.0.1", port=0, limit=4096)
+        server = await asyncio.start_server(handle_tcp, host="127.0.0.1", port=0, limit=65536)
         try:
             port = server.sockets[0].getsockname()[1]
             meta_tmp = root / ".browser.tcp.tmp"
@@ -291,7 +314,7 @@ async def serve(root: Path, read):
                 await writer.wait_closed()
 
     socket_path.unlink(missing_ok=True)
-    server = await asyncio.start_unix_server(handle, path=socket_path, limit=4096)
+    server = await asyncio.start_unix_server(handle, path=socket_path, limit=65536)
     try:
         socket_path.chmod(0o600)
         async with server:

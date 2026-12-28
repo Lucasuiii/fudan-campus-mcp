@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import unicodedata
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
@@ -10,7 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from . import browser, elearning, http_session, live, parsers as p, published_exams, services
+from . import browser, course_index, elearning, http_session, live, parsers as p, published_exams, services
+from .course_index import matches as matches_course
 
 ASSIGNMENTS = "复旦 eLearning · 作业截止"
 ASSIGNMENT_BUDGET = 18
@@ -31,6 +31,8 @@ class Entry(BaseModel):
     course: str | None = None
     course_code: str | None = None
     source_url: str | None = None
+    course_id: str | None = None
+    assignment_id: str | None = None
     submission_status: elearning.SubmissionStatus | None = None
 
 
@@ -41,7 +43,8 @@ class Result(BaseModel):
     timezone: str = "Asia/Shanghai"
     items: list[Entry]
     sources: list[p.SourceReport]
-    view: Literal["agenda", "todo"] = "agenda"
+    view: Literal["agenda", "todo", "assignments"] = "agenda"
+    counts: dict[str, int] | None = None
     course_keyword: str | None = None
     message: str | None = None
 
@@ -106,7 +109,23 @@ async def academics(context, root, start, end, *, api_only=False):
                 await page.close()
 
 
-async def deadlines(context, root, start, end, *, saved_session=False):
+async def _ddl_courses(context, operation, keyword):
+    key = getattr(context, "course_key", None)
+    cached = course_index.lookup(key)
+    if cached and (not keyword or any(matches_course(keyword, c.title, c.course_code) for c in cached)):
+        return cached
+    courses = await elearning.read(context.request, operation)
+    if key is not None:
+        course_index.remember(key, courses.items if courses.status == "ok" else None)
+    return courses.items or ()
+
+
+def _stop_courses(error):
+    return isinstance(error, elearning.RateLimited) or (
+        isinstance(error, p.SourceError) and error.status == "login_required")
+
+
+async def deadlines(context, root, start, end, *, saved_session=False, keyword=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ASSIGNMENT_BUDGET
     snapshot = root / elearning.SESSION_FILE
@@ -117,63 +136,98 @@ async def deadlines(context, root, start, end, *, saved_session=False):
     operation = live.ElearningQuery(source="elearning", operation="courses")
     async with asyncio.timeout_at(deadline):
         if saved_session:
-            courses = await elearning.read(context.request, operation)
+            courses = await _ddl_courses(context, operation, keyword)
         else:
-            courses = await elearning.in_browser(context, root, operation)
+            courses = (await elearning.in_browser(context, root, operation)).items or ()
 
-    selected = courses.items or []
-    if saved_session and len(selected) >= 3:
+    selected = [course for course in courses
+                if not keyword or matches_course(keyword, course.title, course.course_code)]
+    matched = len(selected)
+    candidates = {}
+    narrow = keyword and matched and end - start < timedelta(days=7)
+    if saved_session and (matched >= 3 or narrow):
+        checked = 0
         try:
             async with asyncio.timeout_at(min(deadline, loop.time() + CALENDAR_BUDGET)):
-                candidates = await elearning.calendar_assignment_courses(
-                    context.request, [course.course_id for course in selected], start, end,
-                )
-            selected = [course for course in selected if course.course_id in candidates]
-        except FAILURES:
-            # The per-course Assignments API also works on sites without the calendar API.
-            pass
+                size = elearning.CALENDAR_BATCH
+                for offset in range(0, matched, size):
+                    batch = [course.course_id for course in selected[offset:offset + size]]
+                    candidates.update(await elearning.calendar_assignment_courses(
+                        context.request, batch, start, end))
+                    checked += len(batch)
+        except FAILURES as error:
+            if _stop_courses(error):
+                raise
+        # Never infer absence from an incomplete group, or re-read verified empty courses.
+        selected = [course for i, course in enumerate(selected)
+                    if i >= checked or course.course_id in candidates]
 
-    limit = asyncio.Semaphore(4)
+    # Keep the number of tasks independent of the number of courses.
+    pending = iter(enumerate(selected))
+    results = [None] * len(selected)
+    stopped = None
 
-    async def course_deadlines(course):
-        async with limit:
+    async def worker():
+        nonlocal stopped
+        for index, course in pending:
+            if stopped or loop.time() >= deadline:
+                break
             try:
                 operation = live.ElearningQuery(source="elearning", operation="assignments", course_id=course.course_id)
                 async with asyncio.timeout(8):
-                    result = await elearning.read(context.request, operation)
-                return [Entry(category="作业截止", title=item.title, source=ASSIGNMENTS,
-                              course=course.title, course_code=course.course_code, date=item.due_at.date(),
-                              due_at=item.due_at, source_url=item.url,
-                              submission_status=item.submission_status)
-                        for item in result.items or [] if item.due_at and start <= item.due_at.date() <= end], None
+                    assignments = await elearning.deadline_items(
+                        context.request, operation, candidates.get(course.course_id))
+                entries = [
+                    Entry(category="作业截止", title=item.title, source=ASSIGNMENTS,
+                          course=course.title, course_code=course.course_code, date=item.due_at.date(),
+                          due_at=item.due_at, source_url=item.url,
+                          course_id=course.course_id, assignment_id=getattr(item, "id", None),
+                          submission_status=item.submission_status)
+                    for item in assignments if item.due_at and start <= item.due_at.date() <= end
+                ]
+                results[index] = entries, None
             except FAILURES as error:
-                return [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
+                results[index] = [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
+                if _stop_courses(error):
+                    if stopped is None or isinstance(error, elearning.RateLimited):
+                        stopped = error
+                    break
 
-    tasks = {asyncio.create_task(course_deadlines(course)): course for course in selected}
-    if not tasks:
-        return [], []
+    if not selected:
+        return [], [], matched
+    tasks = [asyncio.create_task(worker()) for _ in range(min(4, len(selected)))]
     try:
-        completed, pending = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()))
-        results = [task.result() for task in tasks if task in completed]
-        results.extend(([], report(f"{ASSIGNMENTS} · {tasks[task].title}", error=TimeoutError()))
-                       for task in tasks if task in pending)
+        completed, _ = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()),
+                                          return_when=asyncio.FIRST_EXCEPTION)
+        for task in completed:
+            task.result()
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    if stopped and not any(row and row[1] is None for row in results):
+        raise stopped
+    for i, row in enumerate(results):
+        if row is None:
+            results[i] = [], report(f"{ASSIGNMENTS} · {selected[i].title}", error=stopped or TimeoutError())
     return ([entry for entries, _ in results for entry in entries],
-            [error for _, error in results if error is not None])
+            [error for _, error in results if error is not None], matched)
 
 
 def interval(window, today):
     if window == "today":
         return today, today
+    if window == "tomorrow":
+        tomorrow = today + timedelta(days=1)
+        return tomorrow, tomorrow
     if window == "next_7_days":
         return today, today + timedelta(days=6)
     if window == "overdue":
         return today - timedelta(days=OVERDUE_DAYS - 1), today
     monday = today - timedelta(days=today.weekday())
+    if window == "next_week":
+        monday += timedelta(days=7)
     return monday, monday + timedelta(days=6)
 
 
@@ -193,6 +247,15 @@ def assemble(start, end, items, reports):
     return Result(status=status, start_date=start, end_date=end, items=items, sources=reports)
 
 
+def assignments_view(result, *, overdue_before):
+    items = [item for item in result.items if item.category == "作业截止"
+             and item.due_at is not None and item.due_at < overdue_before]
+    filtered = assemble(result.start_date, result.end_date, items, result.sources)
+    filtered.view = "assignments"
+    filtered.message = result.message
+    return filtered
+
+
 def todo_view(result, *, overdue_before=None):
     items = [item if item.submission_status is not None else item.model_copy(update={"submission_status": "unknown"})
              for item in result.items if item.category == "作业截止"
@@ -210,34 +273,64 @@ def todo_view(result, *, overdue_before=None):
 
 
 def filter_course(result, keyword):
-    def normalize(text):
-        return unicodedata.normalize("NFKC", text).casefold().strip()
-
-    wanted = normalize(keyword)
-    if not wanted:
+    if not keyword.strip():
         return result
-    items = [item for item in result.items if any(
-        wanted in normalize(value) for value in (item.course or (item.title if item.category != "作业截止" else ""),
-                                                  item.course_code or "")
-    )]
+    items = [item for item in result.items if matches_course(
+        keyword, item.course or (item.title if item.category != "作业截止" else ""), item.course_code)]
     return result.model_copy(update={"items": items, "course_keyword": keyword.strip(),
                                      "status": "empty" if result.status == "ok" and not items else result.status})
 
 
-async def assignment_source(context, root, start, end, *, saved_session=False):
+def deadline_summary(result, now):
+    """Summarize only the filtered entries returned to the caller."""
+    upcoming = []
+    overdue = unknown = 0
+    for item in result.items:
+        if item.category != "作业截止":
+            continue
+        if item.submission_status in (None, "unknown"):
+            unknown += 1
+        elif item.submission_status == "pending" and item.due_at:
+            if item.due_at < now:
+                overdue += 1
+            else:
+                upcoming.append(item.due_at)
+    parts = []
+    if overdue:
+        parts.append(f"已过截止且未交 {overdue} 项")
+    if upcoming:
+        soon = sum(due <= now + timedelta(hours=24) for due in upcoming)
+        if soon:
+            parts.append(f"24 小时内截止且未交 {soon} 项")
+        nearest = min(upcoming).astimezone(p.TZ)
+        parts.append(f"下一项未交作业 {nearest:%m-%d %H:%M} 截止")
+    if unknown:
+        parts.append(f"{unknown} 项提交状态待核对")
+    if not parts:
+        return None
+    prefix = "仅按已读到的结果，" if result.status == "partial" else "本次范围内，"
+    return prefix + "，".join(parts) + "。"
+
+
+async def assignment_source(context, root, start, end, *, saved_session=False, keyword=None):
     try:
-        entries, failures = await deadlines(context, root, start, end, saved_session=saved_session)
+        entries, failures, matched = await deadlines(
+            context, root, start, end, saved_session=saved_session, keyword=keyword)
         summary = report(ASSIGNMENTS, entries=entries) if not failures else p.SourceReport(
-            source=ASSIGNMENTS, status="request_failed", message="部分课程的作业读取失败。")
+            source=ASSIGNMENTS, status="request_failed", message=f"有 {len(failures)} 门课的作业未完整读取。")
+        if keyword and not entries and not failures:
+            summary.message = (f"匹配到 {matched} 门 eLearning 课程，所选日期内没有到期作业。" if matched else
+                               "没有匹配的 eLearning 课程，请核对课程名称或代码。")
         return entries, [summary, *failures]
     except FAILURES as error:
         return [], [report(ASSIGNMENTS, error=error)]
 
 
-async def saved_assignment_source(root, start, end):
+async def saved_assignment_source(root, start, end, *, keyword=None):
     snapshot = root / elearning.SESSION_FILE
     try:
-        saved = json.loads(snapshot.read_text(encoding="utf-8"))
+        original = snapshot.read_bytes()
+        saved = json.loads(original)
         cookies = elearning.canvas_cookies(saved["cookies"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -248,16 +341,21 @@ async def saved_assignment_source(root, start, end):
             storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root),
         )
         try:
-            context = SimpleNamespace(request=request)
-            entries, reports = await assignment_source(context, root, start, end, saved_session=True)
+            key = course_index.key(root, original)
+            context = SimpleNamespace(request=request, course_key=key)
+            entries, reports = await assignment_source(context, root, start, end, saved_session=True, keyword=keyword)
+            if not snapshot.exists() or snapshot.read_bytes() != original:
+                course_index.forget(key)
+                return None
             if reports[0].status == "login_required":
+                course_index.forget(key)
                 return None
             if reports[0].status in {"ok", "empty"}:
                 state = await request.storage_state()
                 updated = elearning.canvas_cookies(state["cookies"])
-                if updated:
+                if updated and updated != cookies:
                     with suppress(OSError):
-                        elearning.save_private_json(snapshot, {"cookies": updated, "origins": []})
+                        elearning.rotate_snapshot(snapshot, key, updated)
             return entries, reports
         finally:
             await request.dispose()
@@ -270,24 +368,40 @@ async def public_source(args, root, start, end):
     return entries_between(extra, start, end), [summary]
 
 
-async def overdue_result(root, context=None):
-    start, end = interval("overdue", datetime.now(p.TZ).date())
-    found = await saved_assignment_source(root, start, end)
+def assignment_options(request):
+    return {"keyword": request.course_keyword} if request.course_keyword else {}
+
+
+async def assignments_result(root, request, context=None):
+    start, end = interval(request.window, datetime.now(p.TZ).date())
+    found = await saved_assignment_source(root, start, end, **assignment_options(request))
     if found is None:
         if context is None:
-            async with browser.browser(root) as active:
-                found = await assignment_source(active, root, start, end)
+            found = await _recover_assignments(root, start, end, request)
         else:
-            found = await assignment_source(context, root, start, end)
-    return assemble(start, end, *found)
+            found = await assignment_source(context, root, start, end, **assignment_options(request))
+    result = assemble(start, end, *found)
+    if request.course_keyword and result.status == "empty" and result.sources:
+        result.message = result.sources[0].message
+    return result
+
+
+async def _recover_assignments(root, start, end, request):
+    """The caller already holds the profile lock. Never rerun successful academic reads."""
+    try:
+        async with browser.browser(root) as context:
+            return await assignment_source(context, root, start, end, **assignment_options(request))
+    except FAILURES as error:
+        return [], [report(ASSIGNMENTS, error=error)]
 
 
 async def read(context, root, request, *, api_only=False, saved=None):
-    if request.window == "overdue":
-        return await overdue_result(root, context)
+    if request.window == "overdue" or request.assignments_only:
+        return await assignments_result(root, request, context)
     start, end = interval(request.window, datetime.now(p.TZ).date())
     async with asyncio.TaskGroup() as tasks:
-        saved_assignments = saved if saved is not None else tasks.create_task(saved_assignment_source(root, start, end))
+        saved_assignments = saved if saved is not None else tasks.create_task(
+            saved_assignment_source(root, start, end, **assignment_options(request)))
         items, reports, exam_args = await academics(context, root, start, end, api_only=api_only)
         auth_required = api_only and any(row.status == "login_required" for row in reports)
         supplement = (
@@ -295,13 +409,14 @@ async def read(context, root, request, *, api_only=False, saved=None):
             if exam_args is not None and not auth_required else None
         )
         assignments = await saved_assignments
-        if assignments is None and not api_only:
-            assignments = await assignment_source(context, root, start, end)
+        if assignments is None and not auth_required:
+            if api_only:
+                assignments = await _recover_assignments(root, start, end, request)
+            else:
+                assignments = await assignment_source(context, root, start, end, **assignment_options(request))
     if auth_required:
         # Let the shared portal path renew only the teaching-system session.
         return assemble(start, end, [], reports).model_copy(update={"status": "login_required"})
-    if assignments is None:
-        raise services.BrowserNeeded()
     results = [assignments]
     if supplement is not None:
         results.append(supplement.result())
@@ -317,16 +432,28 @@ async def query(request):
         if active is not None:
             return active
         with browser.profile_lock() as root:
-            if request.window == "overdue":
-                return await overdue_result(root)
+            if request.window == "overdue" or request.assignments_only:
+                return await assignments_result(root, request)
             start, end = interval(request.window, datetime.now(p.TZ).date())
-            saved = asyncio.create_task(saved_assignment_source(root, start, end))
+            saved = asyncio.create_task(saved_assignment_source(root, start, end, **assignment_options(request)))
 
             async def read_agenda(context, state, operation, *, api_only=False):
                 return await read(context, state, operation, api_only=api_only, saved=saved)
 
             try:
                 return await services.read_with_jwgl_session(root, request, read_agenda)
+            except FAILURES as error:
+                # A portal failure must not invalidate a separately verified Canvas result.
+                found = await saved
+                if found is None:
+                    needs_login = (isinstance(error, p.SourceError) and error.status == "login_required"
+                                   and not (root / elearning.SESSION_FILE).exists())
+                    reason = (p.SourceError("login_required", "请先登录以查询作业。") if needs_login else
+                              p.SourceError("request_failed", "作业状态未核实，请单独查询 eLearning 作业。"))
+                    found = [], [report(ASSIGNMENTS, error=reason)]
+                entries, summaries = found
+                reports = [report(source, error=error) for source in (p.COURSES, p.EXAMS)]
+                return assemble(start, end, entries, [*reports, *summaries])
             finally:
                 if not saved.done():
                     saved.cancel()
@@ -334,6 +461,6 @@ async def query(request):
                     await saved
     except FAILURES as error:
         start, end = interval(request.window, datetime.now(p.TZ).date())
-        sources = (ASSIGNMENTS,) if request.window == "overdue" else (p.COURSES, p.EXAMS, ASSIGNMENTS)
+        sources = (ASSIGNMENTS,) if request.window == "overdue" or request.assignments_only else (p.COURSES, p.EXAMS, ASSIGNMENTS)
         return assemble(start, end, [], [report(source, error=error)
                                         for source in sources])

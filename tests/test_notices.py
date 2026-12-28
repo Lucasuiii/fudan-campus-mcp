@@ -53,6 +53,26 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actual, ["/gzdt/list.htm", "/gzdt/list2.htm"])
         self.assertTrue(result.has_more_pages)
 
+    def test_multiple_classes_and_nested_titles_keep_pagination(self):
+        html = """<nav><a href="/bad" class="next-page">上一页</a></nav>
+            <div class="list wp_article_list_table block">
+            <table><tr><td><a href="/demo.htm"><b>中文</b>标题</a></td>
+            <td class="date ti other">2031-02-03</td></tr></table></div>
+            <div><a class="page next enabled" href="list2.htm">下一页</a></div>"""
+        items, following = notices.parse_page(html)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].title.replace(" ", ""), "中文标题")
+        self.assertEqual(items[0].url, notices.ORIGIN + "/demo.htm")
+        self.assertEqual(following, notices.INDEX + "list2.htm")
+
+    def test_incomplete_or_invalid_listing_is_not_cached_as_empty(self):
+        for html in ('<table class="wp_article_list_table"></table>',
+                     page(("2030-01-01", "通知标题", "/post"), next_path="list2.htm?q=1"),
+                     page(("2030-02-30", "非法日期", "/post"))):
+            with self.assertRaises(parsers.SourceError) as err:
+                notices.parse_page(html)
+            self.assertEqual(err.exception.status, "structure_changed")
+
     def test_invalid_markup_is_distinct_from_no_matches(self):
         with self.assertRaises(parsers.SourceError) as error:
             notices.parse_page("<title>虚构</title>")

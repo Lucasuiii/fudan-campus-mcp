@@ -430,3 +430,116 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         # Shared helper preserves non-pruned tools verbatim.
         self.assertEqual(schema.published_result("fudan_unknown", {"properties": {"a": {}}}), {"properties": {"a": {}}})
         self.assertEqual(dispatch.compact({"a": None, "b": 1}, {"properties": {"a": {"type": "null"}, "b": {"type": "integer"}}, "required": ["b"]}, {}), {"b": 1})
+
+    async def test_forum_post_write_isolation_and_schema(self):
+        from fdu_mcp import forum
+        tools = {tool.name: tool for tool in await self.server.list_tools()}
+        post_tool = tools["fudan_forum_post"]
+        self.assertFalse(post_tool.annotations.readOnlyHint)
+        self.assertIn("items", post_tool.outputSchema["properties"])
+        self.assertNotIn("reviews", post_tool.outputSchema["properties"])
+        self.assertNotIn("CourseReview", post_tool.outputSchema.get("$defs", {}))
+        self.assertNotIn("fudan_forum_post", dispatch.INDEPENDENT)
+        self.assertNotIn("fudan_forum_post", public_cache.TTL)
+
+        for _ in range(3):
+            self.server._backoff.observe("fudan_forum_post", "request_failed")
+        self.assertTrue(self.server._backoff.blocked("fudan_forum_post"))
+
+        started_read = asyncio.Event()
+        release_read = asyncio.Event()
+        started_write = asyncio.Event()
+        release_write = asyncio.Event()
+        calls = []
+
+        async def fake_forum(request, args):
+            calls.append(request.operation)
+            if request.operation == "latest":
+                if len([c for c in calls if c == "latest"]) == 1:
+                    started_read.set()
+                    await release_read.wait()
+                return forum.ForumResult(status="empty", items=[], message="empty")
+            if request.operation == "post":
+                if len([c for c in calls if c == "post"]) == 1:
+                    started_write.set()
+                    await release_write.wait()
+                return forum.ForumResult(
+                    status="ok",
+                    items=[forum.Post(hole_id=42, division_id=1, tags=["默认"], excerpt="test")],
+                    message="posted",
+                )
+            raise AssertionError(request.operation)
+
+        with patch.object(forum, "query", side_effect=fake_forum):
+            r1 = asyncio.create_task(self.server.call_tool("fudan_forum_latest", {"limit": 1}))
+            await asyncio.wait_for(started_read.wait(), 2)
+            w1 = asyncio.create_task(self.server.call_tool("fudan_forum_post", {"content": "hello", "confirm": True}))
+            w2 = asyncio.create_task(self.server.call_tool("fudan_forum_post", {"content": "hello", "confirm": True}))
+            await asyncio.sleep(0)
+            r2 = asyncio.create_task(self.server.call_tool("fudan_forum_latest", {"limit": 1}))
+            await asyncio.sleep(0)
+            release_read.set()
+            await asyncio.wait_for(started_write.wait(), 2)
+            release_write.set()
+            results = await asyncio.gather(r1, w1, w2, r2)
+        self.assertEqual(calls.count("post"), 2)
+        self.assertEqual(calls.count("latest"), 2)
+        self.assertEqual(results[1][1]["status"], "ok")
+        self.assertEqual(results[2][1]["status"], "ok")
+        self.assertEqual(public_cache.count(self.root), 0)
+
+    async def test_serve_stdio_enables_serving_and_course_index(self):
+        from contextlib import asynccontextmanager
+        from fdu_mcp import course_index, http_session
+        seen = {}
+
+        @asynccontextmanager
+        async def fake_pool(idle_seconds=30.0):
+            seen["idle_seconds"] = idle_seconds
+            yield
+
+        @asynccontextmanager
+        async def fake_pools():
+            yield
+
+        async def fake_run():
+            seen["serving"] = self.server._serving
+            seen["course_index"] = course_index.enabled.get()
+
+        self.assertFalse(course_index.enabled.get())
+        with patch.object(entry.b, "idle_browser_pool", side_effect=fake_pool), \
+                patch.object(http_session, "connection_pools", side_effect=fake_pools), \
+                patch.object(self.server, "run_stdio_async", side_effect=fake_run):
+            await entry._serve_stdio()
+        self.assertEqual(seen, {"idle_seconds": 15, "serving": True, "course_index": True})
+        self.assertFalse(course_index.enabled.get())
+
+    def test_elearning_result_keeps_private_attr_and_shared_schema(self):
+        from fdu_mcp import elearning
+        res = elearning.Result(status="ok", message="ok")
+        res._assignment_refs = (("1", "HW1"),)
+        self.assertEqual(res._assignment_refs, (("1", "HW1"),))
+        self.assertNotIn("_assignment_refs", res.model_dump())
+        s = elearning.Result.model_json_schema()
+        self.assertIn("items", s["properties"])
+        self.assertNotIn("_assignment_refs", s["properties"])
+
+    async def test_notices_soup_strainer_and_cache_coexist(self):
+        html = (
+            '<html><body><div class="noise"><a href="/ignore">noise</a></div>'
+            '<table class="wp_article_list_table"><tr>'
+            '<td><a href="/ab/cd/c123a456/page.htm">选课通知</a></td>'
+            '<td class="ti">2026-12-01</td></tr></table>'
+            '<a class="next" href="/gzdt/list2.htm">下一页</a></body></html>'
+        )
+        rows, next_url = notices.parse_page(html)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].title, "选课通知")
+        self.assertEqual(next_url, notices.INDEX + "list2.htm")
+        page = notices.Page(fetched_at=self.notice.fetched_at, items=rows, next_url=next_url)
+        with patch.object(notices, "_fetch_page", return_value=page) as fetch:
+            _, first = await self.server.call_tool(self.name, {"pages": 1})
+            _, second = await self.server.call_tool(self.name, {"pages": 1})
+            self.assertEqual(fetch.await_count, 1)
+            self.assertEqual(first["items"], second["items"])
+            self.assertEqual(first["fetched_at"], second["fetched_at"])

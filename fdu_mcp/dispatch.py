@@ -283,7 +283,7 @@ class CampusMCP(FastMCP):
                          if "default" not in fields[k] or type(v) is not type(fields[k]["default"])
                          or v != fields[k]["default"]}
             if name == "fudan_academic_overview":
-                default_window = "week" if canonical.get("view", "agenda") == "todo" else "today"
+                default_window = "today" if canonical.get("view", "agenda") == "agenda" else "week"
                 if canonical.get("window") == default_window:
                     canonical.pop("window")
         key = (name, json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")))

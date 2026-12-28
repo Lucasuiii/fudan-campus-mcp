@@ -105,8 +105,27 @@ def semester_boundary(entry):
     return None
 
 
+def semester_result(default, entries, now):
+    current, start = parsers.resolve_semester(default, entries, today=now.date())
+    semesters = []
+    for ident, entry in entries.items():
+        monday = None
+        with suppress(ValueError):
+            monday = parsers.teaching_monday(entry.get("startDate"))
+        semesters.append(Semester(id=ident, name=plain(entry.get("name")), teaching_start=monday,
+                                  current=ident == current, end_date=semester_boundary(entry)))
+    semesters.sort(key=lambda item: item.teaching_start or date.min, reverse=True)
+    week = week_result(now.date(), current, start, semester_boundary(entries[current]))
+    return Result(status="ok", message="已读取学期列表。" + week.message, semesters=semesters,
+                  semester_id=current, fetched_at=now, day=week.day, week=week.week,
+                  week_start=week.week_start, week_end=week.week_end)
+
+
 def teaching_week(html, day, wanted):
-    _, entries = parsers.semester_entries(html)
+    return week_from_terms(*parsers.semester_entries(html), day, wanted)
+
+
+def week_from_terms(default, entries, day, wanted):
     if wanted is None:
         eligible = []
         for sid, entry in entries.items():
@@ -117,8 +136,12 @@ def teaching_week(html, day, wanted):
         if not eligible:
             return Result(status="empty", day=day, message="日期早于已知学期的首个教学周。")
         _, wanted = max(eligible)
-    sid, start = parsers.semester(html, wanted)
+    sid, start = parsers.resolve_semester(default, entries, wanted)
     end = semester_boundary(entries[sid])
+    return week_result(day, sid, start, end)
+
+
+def week_result(day, sid, start, end):
     if day < start or (end is not None and day > end):
         return Result(status="empty", day=day, semester_id=sid, message="所查日期不在该学期的教学周范围内。")
     week = (day - start).days // 7 + 1
@@ -289,26 +312,18 @@ async def read(context, root, request, *, api_only=False):
                           message="已读取课表中有排课的课程。", semester_id=sid,
                           selected_courses=courses, fetched_at=datetime.now(parsers.TZ))
         endpoint = base + SEARCH
-        html = await services.timetable_page(context, page, base, root=root)
+        if request.operation != "syllabus":
+            terms = await services.timetable_terms(context, page, base, root=root)
         if request.operation == "week":
-            return teaching_week(html, date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date(),
-                                 request.semester_id)
+            day = date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date()
+            return week_from_terms(*terms, day, request.semester_id)
         if request.operation == "semesters":
-            current, _ = parsers.semester(html)
-            _, entries = parsers.semester_entries(html)
-            semesters = []
-            for ident, entry in entries.items():
-                monday = None
-                with suppress(ValueError):
-                    monday = parsers.teaching_monday(entry.get("startDate"))
-                semesters.append(Semester(id=ident, name=plain(entry.get("name")), teaching_start=monday,
-                                          current=ident == current, end_date=semester_boundary(entry)))
-            semesters.sort(key=lambda item: item.teaching_start or date.min, reverse=True)
-            return Result(status="ok", message="已读取学期列表。", semesters=semesters,
-                          semester_id=current, fetched_at=datetime.now(parsers.TZ))
+            return semester_result(*terms, datetime.now(parsers.TZ))
         if request.operation == "lessons":
-            sid, _ = parsers.semester(html, request.semester_id)
-            current, _ = parsers.semester(html)
+            current, _ = parsers.resolve_semester(*terms)
+            sid = current
+            if request.semester_id:
+                sid, _ = parsers.resolve_semester(*terms, request.semester_id)
             course_url = base + browser.TIMETABLE_PATH
             raw = await browser.get_body(context, f"{course_url}/semester/{current}/print-data", course_url)
             ident = parsers.student_id(parsers.student_table(raw))

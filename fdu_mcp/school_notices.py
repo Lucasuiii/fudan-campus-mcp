@@ -217,16 +217,31 @@ def parse_notice_list(html: str, page_url: str) -> list[NoticeItem]:
     soup = BeautifulSoup(html, "html.parser")
     base_no_hash = page_url.split("#")[0]
     found: dict[str, NoticeItem] = {}
+    single = {}
 
-    for a in soup.select("a[href]"):
+    def one_target(container):
+        # Keep identities local to this DOM. Hashing a Tag serializes its subtree.
+        key = id(container)
+        if key not in single:
+            first = None
+            for child in container.descendants:
+                if child.name != "a" or not (target := child.get("href")):
+                    continue
+                if first is not None and target != first:
+                    single[key] = False
+                    return False
+                first = target
+            single[key] = first is not None
+        return single[key]
+
+    for a in soup.find_all("a", href=True):
         href = a.get("href")
         if not href or href.startswith("#") or href.lower().startswith("javascript:"):
             continue
         row = a.find_parent(["li", "tr", "article", "dd"]) or a.find_parent("div")
         if row is None or row.name in ("body", "html"):
             continue
-        row_hrefs = {x.get("href") for x in row.select("a[href]") if x.get("href")}
-        if len(row_hrefs) != 1:
+        if not one_target(row):
             continue
         full = _source_link(page_url, href)
         if not full or full == base_no_hash or FILE_RE.search(urlsplit(full).path):
@@ -239,8 +254,7 @@ def parse_notice_list(html: str, page_url: str) -> list[NoticeItem]:
         row_text = _clean(row.get_text(" ", strip=True))
         dt = find_date(row_text.replace(title, " ")) or find_date(row_text)
         if not dt and row.parent is not None and row.parent.name not in ("body", "html"):
-            parent_hrefs = {x.get("href") for x in row.parent.select("a[href]") if x.get("href")}
-            if len(parent_hrefs) == 1:
+            if one_target(row.parent):
                 p_text = _clean(row.parent.get_text(" ", strip=True))
                 dt = find_date(p_text.replace(title, " ")) or find_date(p_text)
         if not dt:
