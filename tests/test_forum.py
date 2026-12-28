@@ -477,11 +477,22 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fetch.await_count, len(answers))
         return result
 
+    def test_forum_query_omits_default_none_tags_in_json(self):
+        default_query = live.ForumQuery(source="forum", operation="latest", limit=5)
+        explicit_none = live.ForumQuery(source="forum", operation="post", limit=1, content="正文", tags=None, confirm=True)
+        with_tags = live.ForumQuery(source="forum", operation="post", limit=1, content="正文", tags=["高数"], confirm=True)
+        with_empty_tags = live.ForumQuery(source="forum", operation="post", limit=1, content="正文", tags=[], confirm=True)
+        self.assertNotIn("tags", json.loads(default_query.model_dump_json()))
+        self.assertNotIn("tags", json.loads(explicit_none.model_dump_json()))
+        self.assertEqual(json.loads(with_tags.model_dump_json())["tags"], ["高数"])
+        self.assertEqual(json.loads(with_empty_tags.model_dump_json())["tags"], [])
+
     async def test_reply_without_a_clear_answer_is_unknown_and_never_resent(self):
         def answer(status, body=""):
             return AsyncMock(status=status, text=AsyncMock(return_value=body))
 
         for lost in (TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502),
+                     answer(202, '{"message": "accepted"}'), answer(204),
                      answer(200, "<html>Bad gateway</html>"), answer(200, "null"), answer(200, '{"message": "ok"}')):
             with self.subTest(lost=lost):
                 result = await self._reply(lost)
@@ -628,6 +639,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
 
         for lost in (
             TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502),
+            answer(202, '{"message": "accepted"}'), answer(204),
             answer(201, "<html>Bad gateway</html>"), answer(201, "null"),
             answer(201, '{"message": "ok"}'), answer(201, '{"id": true}'), answer(201, '{"id": 0}'),
         ):

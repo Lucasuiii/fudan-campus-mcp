@@ -7,7 +7,7 @@ import secrets
 import sys
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_serializer, model_validator
 
 from . import parsers as p
 
@@ -47,6 +47,14 @@ class ForumQuery(BaseModel):
     confirm: bool = False
     course_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
     group_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+
+    @model_serializer(mode="wrap")
+    def serialize_request(self, handler):
+        # Older login processes reject unknown fields even when set to defaults.
+        data = handler(self)
+        if self.tags is None:
+            data.pop("tags", None)
+        return data
 
     @model_validator(mode="after")
     def validate_limit(self):

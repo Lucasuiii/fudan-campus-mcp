@@ -91,7 +91,7 @@ async def request_json(context, url, *, token=None, data=None, post=False):
         if not post and response.status in (400, 422) and re.search(r"/holes/\d+/floors\?", url):
             raise PageRejected("request_failed", f"茶楼楼层分页请求失败（HTTP {response.status}）。")
         if response.status not in (200, 201):
-            if response.status >= 500:
+            if response.status >= 500 or (post and not url.startswith(AUTH) and 200 <= response.status < 300):
                 raise Unclear("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
             detail = None if url.startswith(AUTH) else await _error_detail(response)
             message = (
