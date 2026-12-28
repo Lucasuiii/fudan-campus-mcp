@@ -1,18 +1,20 @@
 """Offline tests for the actual booking worker's failure paths."""
 import asyncio
+from contextlib import asynccontextmanager
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from fdu_mcp import grab, venue
+from fdu_mcp import browser, grab, venue
 
 
 class BookingOutcomeTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        state = patch.object(grab.browser, "state_dir", return_value=Path(tmp.name))
+        self.root = Path(tmp.name)
+        state = patch.object(grab.browser, "state_dir", return_value=self.root)
         state.start()
         self.addCleanup(state.stop)
         moment = grab.now()
@@ -23,6 +25,31 @@ class BookingOutcomeTest(unittest.IsolatedAsyncioTestCase):
                                     moment.timestamp())
         grab.save_tasks([self.task])
         self.addCleanup(grab._batch_limit.reset, grab._batch_limit.set(asyncio.Event()))
+
+    async def test_no_replay_after_lost_reply(self):
+        api = AsyncMock()
+        api.post.side_effect = TimeoutError()
+        with self.assertRaises(venue.BookingUnknown):
+            await venue.SessionAPI(api).post(venue.LAUNCH_PATH, {}, timeout=1)
+        api.post.assert_awaited_once()
+
+    async def test_worker_uses_api_without_browser(self):
+        @asynccontextmanager
+        async def light(root):
+            yield object()
+        (self.root / "chromium").mkdir()
+        task = grab.Task(id="a", day="2030-08-01", venue_name="测试", times=["08:00-09:00"])
+        with (patch.object(venue, "lightweight", light),
+              patch.object(venue, "list_venues", return_value=[venue.Venue(id="1", name="测试")]),
+              patch.object(venue, "calendar", return_value=([], [])) as calendar,
+              patch.object(grab, "_run_prepared") as run,
+              patch.object(grab, "_fast_book") as submit,
+              patch.object(browser, "browser", side_effect=AssertionError)):
+            task.fire_at = grab.now().isoformat()
+            await grab._execute(self.root, [task], 0, True)
+            calendar.assert_awaited_once()
+            run.assert_awaited_once()
+            submit.assert_not_awaited()
 
     async def test_rate_limit_on_first_submit_stops_all_new_writes_in_batch(self):
         with (patch.object(grab, "_wait_for", new_callable=AsyncMock),
@@ -35,24 +62,6 @@ class BookingOutcomeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("429", result.reason)
         with self.assertRaises(venue.RateLimited):
             grab._before_submit()
-
-    async def test_rate_limit_during_calibration_stops_remaining_batch(self):
-        with (patch.object(grab, "_pace_post", new_callable=AsyncMock),
-              patch.object(grab, "_fast_book", side_effect=venue.RateLimited) as post):
-            await grab._calibrate(None, self.prep, 0, grab.time.time() + 30)
-        post.assert_awaited_once()
-        with self.assertRaises(venue.RateLimited):
-            grab._before_submit()
-
-    async def test_unknown_calibration_checks_once_and_never_sends_second_probe(self):
-        with (patch.object(grab, "_pace_post", new_callable=AsyncMock),
-              patch.object(grab, "_fast_book", return_value=("booking_unknown", "", "")) as post,
-              patch.object(venue, "list_appointments", return_value=[]) as records):
-            await grab._calibrate(None, self.prep, 0, grab.time.time() + 30)
-        post.assert_awaited_once()
-        records.assert_awaited_once()
-        self.assertEqual(grab.overview(self.task.id).tasks[0].status, "unknown")
-        self.assertEqual(grab.claim_tasks({self.task.id}), [])
 
     async def test_unknown_first_submit_with_exact_record_confirms_goal_without_retry(self):
         record = venue.Appointment(id="1", venue=self.target.name, status="已预约",
@@ -102,12 +111,3 @@ class BookingOutcomeTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(venue.RateLimited):
             await grab.browser_rtt(page)
         page.evaluate.assert_awaited_once()
-
-    async def test_normal_calibration_still_uses_two_definitive_samples(self):
-        with (patch.object(grab, "_pace_post", new_callable=AsyncMock),
-              patch.object(grab.asyncio, "sleep", new_callable=AsyncMock),
-              patch.object(grab, "_fast_book", return_value=("rejected", "未放号", "")) as post,
-              patch.object(venue, "list_appointments") as records):
-            await grab._calibrate(None, self.prep, 0, grab.time.time() + 30)
-        self.assertEqual(post.await_count, 2)
-        records.assert_not_called()

@@ -203,10 +203,15 @@ from fdu_mcp.__main__ import main
                             self.assertIn(result.structuredContent["status"], {"ok", "empty"})
                             continue
                         if tool.name == "fudan_venue_grab_schedule":
-                            result = await session.call_tool(tool.name, {
-                                "day": "2042-09-08", "venue_name": "虚构场馆",
-                                "times": ["19:00-20:00"]})
+                            wanted = {"day": "2042-09-08", "venue_name": "虚构场馆", "times": ["19:00-20:00"]}
+                            first = await session.call_tool(tool.name, wanted)
+                            self.assertEqual(first.structuredContent["status"], "invalid_input")
+                            result = await session.call_tool(tool.name, {**wanted, "phone": "13800138000"})
                             self.assertEqual(result.structuredContent["status"], "ok")
+                            self.assertIn("没有检测到定时执行器", result.structuredContent["message"])
+                            reused = await session.call_tool(tool.name, {**wanted, "day": "2042-09-09"})
+                            self.assertEqual(reused.structuredContent["status"], "ok")
+                            self.assertNotIn("13800138000", str(reused))
                             continue
                         if tool.name == "fudan_venue_grab_cancel":
                             result = await session.call_tool(tool.name, {"task_id": "g-000000"})

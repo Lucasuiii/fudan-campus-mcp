@@ -120,6 +120,7 @@ def save_routes(root: Path, routes: dict) -> None:
 
 
 def clear_browser(root: Path) -> None:
+    (root / "venue-session.json").unlink(missing_ok=True)
     profile = root / "chromium"
     if profile.exists():
         private_dir(profile)

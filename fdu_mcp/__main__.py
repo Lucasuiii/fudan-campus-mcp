@@ -763,7 +763,7 @@ def main():
     login_entry.add_argument("--canteen", action="store_true", help="在浏览器打开复旦食堂情况")
     login_entry.add_argument("--ecard", action="store_true", help="在浏览器打开校园一卡通消费查询")
     login_entry.add_argument("--venue", action="store_true", help="在浏览器打开体育场馆预约系统")
-    clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
+    clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器、登录会话和历史抢场任务")
     clear.add_argument("--yes", action="store_true", required=True)
     check = commands.add_parser("venue-check", help="校验体育场馆会话与接口")
     check.add_argument("--day", required=True, help="校验用的日期，YYYY-MM-DD")
@@ -794,7 +794,14 @@ def main():
         elif args.command == "clear-session":
             with b.profile_lock() as root:
                 b.clear_browser(root)
-            print("已清除专用浏览器会话。")
+                print("已清除专用浏览器和各模块的登录会话。")
+                active, pending = grab.clear_history()
+            print("已清除已结束的抢场任务。")
+            if active:
+                print(f"还有 {active} 个待执行或执行中的任务保留（含手机号）。"
+                      "请在下次抢场前重新执行 login --venue；不再需要的待执行任务请先撤销。")
+            if pending:
+                print(f"另保留 {pending} 条待核对记录，已移除手机号。请查询学校预约记录，勿重复提交。")
         elif args.command in {"store-login", "forget-login", "store-otp", "forget-otp"}:
             if sys.platform != "win32":
                 os.umask(0o077)
