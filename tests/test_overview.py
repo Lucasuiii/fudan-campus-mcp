@@ -93,16 +93,17 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
             url=None, submission_status="submitted",
         )])
         context = SimpleNamespace(request=object())
-        for calendar_result, expected in (({"2"}, ["2"]), (p.changed("Unexpected calendar"), ["1", "2", "3"])):
+        for calendar_result, expected in (({"2": {}}, ["2"]), (p.changed("Unexpected calendar"), ["1", "2", "3"])):
             calendar = (AsyncMock(side_effect=calendar_result) if isinstance(calendar_result, Exception)
                         else AsyncMock(return_value=calendar_result))
             with (TemporaryDirectory() as directory,
                   patch.object(elearning, "read", AsyncMock(side_effect=[courses, *[rows] * len(expected)])) as read,
                   patch.object(elearning, "calendar_assignment_courses", calendar)):
-                entries, failures = await overview.deadlines(
+                entries, failures, matched = await overview.deadlines(
                     context, Path(directory), today, today, saved_session=True,
                 )
             self.assertEqual([call.args[1].course_id for call in read.await_args_list[1:]], expected)
+            self.assertEqual(matched, 3)
             self.assertEqual([item.submission_status for item in entries], ["submitted"] * len(expected))
             self.assertEqual(failures, [])
 
@@ -151,6 +152,64 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "empty")
         self.assertTrue(academic.await_args.kwargs["api_only"])
         fallback.assert_not_awaited()
+
+    async def test_canvas_recovery_does_not_replay_the_teaching_system(self):
+        request = OverviewQuery(source="overview", window="today")
+        day = datetime.now(p.TZ).date()
+        exam = overview.Entry(category="普通课程考试", source=p.EXAMS, title="test", date=day)
+        for unavailable in [False, True]:
+            with (patch.object(overview, "academics", return_value=(
+                    [exam], [overview.report(p.EXAMS, entries=[exam])], ("fixture",))) as academics,
+                  patch.object(overview, "saved_assignment_source", return_value=None),
+                  patch.object(overview, "public_source", return_value=([], [])) as public,
+                  patch.object(overview.browser, "browser", side_effect=TimeoutError if unavailable else None),
+                  patch.object(overview, "assignment_source", return_value=(
+                      [], [overview.report(overview.ASSIGNMENTS, entries=[])])) as fallback):
+                result = await overview.read(None, Path("."), request, api_only=True)
+            self.assertEqual(result.status, "partial" if unavailable else "ok")
+            self.assertEqual(result.items, [exam])
+            self.assertEqual(result.sources[1].source, overview.ASSIGNMENTS)
+            academics.assert_awaited_once()
+            public.assert_awaited_once()
+            self.assertEqual(fallback.await_count, 0 if unavailable else 1)
+
+    async def test_teaching_login_failure_keeps_saved_canvas(self):
+        request = OverviewQuery(source="overview", window="today")
+        day = datetime.now(p.TZ).date()
+        task = overview.Entry(category="作业截止", source=overview.ASSIGNMENTS, title="demo", date=day)
+        with (patch.object(overview.live, "relay", return_value=None),
+              patch.object(overview.browser, "profile_lock"),
+              patch.object(overview.services, "read_with_jwgl_session", side_effect=p.SourceError("login_required", "login")),
+              patch.object(overview, "saved_assignment_source", return_value=(
+                  [task], [overview.report(overview.ASSIGNMENTS, entries=[task])])),
+              patch.object(overview.browser, "browser", side_effect=AssertionError)):
+            result = await overview.query(request)
+        self.assertEqual(result.items, [task])
+        self.assertEqual(result.status, "partial")
+        self.assertEqual([r.status for r in result.sources], ["login_required", "login_required", "ok"])
+
+    async def test_cancelled_agenda_stops_the_saved_read(self):
+        event = asyncio.Event()
+        done = asyncio.Event()
+
+        async def hold(*args):
+            event.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                done.set()
+
+        async def abort(*args):
+            await event.wait()
+            raise asyncio.CancelledError
+
+        with (patch.object(overview.live, "relay", return_value=None),
+              patch.object(overview.browser, "profile_lock"),
+              patch.object(overview.services, "read_with_jwgl_session", side_effect=abort),
+              patch.object(overview, "saved_assignment_source", side_effect=hold),
+              self.assertRaises(asyncio.CancelledError)):
+            await overview.query(OverviewQuery(source="overview", window="today"))
+        self.assertTrue(done.is_set())
 
     async def test_a_slow_course_keeps_assignments_from_other_courses(self):
         today = date(2042, 9, 10)

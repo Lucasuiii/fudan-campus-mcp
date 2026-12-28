@@ -108,6 +108,8 @@ class ElearningQuery(BaseModel):
 
     source: Literal["elearning"]
     operation: Literal["courses", "assignments", "announcements", "updates", "files", "assignment_detail", "read_file"]
+    # Local rendering hint. Older browser relays keep their original wire format.
+    excerpt_limit: StrictInt | None = Field(default=None, ge=1, le=50, exclude=True)
     course_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
     since: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     assignment_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
@@ -132,7 +134,7 @@ class AcademicQuery(BaseModel):
     day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
-OverviewWindow = Literal["today", "week", "next_7_days", "overdue"]
+OverviewWindow = Literal["today", "tomorrow", "week", "next_week", "next_7_days", "overdue"]
 
 
 class OverviewQuery(BaseModel):
@@ -140,6 +142,8 @@ class OverviewQuery(BaseModel):
 
     source: Literal["overview"]
     window: OverviewWindow
+    assignments_only: bool = False
+    course_keyword: str | None = Field(default=None, max_length=100)
 
 
 class CanteenQuery(BaseModel):
