@@ -1,0 +1,10 @@
+[Unit]
+Description=Start Fudan venue booking tasks before the 07:00 release
+
+[Timer]
+OnCalendar=*-*-* 06:56:30 Asia/Shanghai
+AccuracySec=1s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -127,6 +127,7 @@ def save_routes(root: Path, routes: dict) -> None:
 
 
 def clear_browser(root: Path) -> None:
+    (root / "venue-session.json").unlink(missing_ok=True)
     (root / "jwgl-direct.json").unlink(missing_ok=True)
     (root / "canteen-session.json").unlink(missing_ok=True)
     profile = root / "chromium"
