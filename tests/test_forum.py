@@ -440,14 +440,17 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_every_list_says_how_to_go_on(self):
         moments = [f"2026-12-28T13:05:{second:02}.120+00:00" for second in range(59, 19, -1)]
-        holes = [{"id": 900 - n, "division_id": 1, "time_updated": moment} for n, moment in enumerate(moments)]
+        created = [moment.replace("2026-12-28", "2026-12-27") for moment in moments]
+        holes = [
+            {"id": 900 - n, "division_id": 1, "time_created": original, "time_updated": updated}
+            for n, (original, updated) in enumerate(zip(created, moments))
+        ]
         floors = [{"id": 500 - n, "hole_id": 7, "content": "虚构"} for n in range(40)]
         notes = [{"id": n + 1, "message": "虚构"} for n in range(40)]
-        later = {"before": moments[9]}
         for call, given, rows, path, sent, hint in (
-            (fudan_forum_latest, {"limit": 10, **later}, holes[:10], "/holes", {"start_time": moments[9]}, f"before={moments[9]}。"),
+            (fudan_forum_latest, {"limit": 10, "before": moments[0]}, holes[:10], "/holes", {"order": "time_updated", "start_time": moments[0]}, f"before={moments[9]}。"),
             (fudan_forum_latest, {"limit": 10}, holes[:9], "/holes", {"length": 10}, None),
-            (fudan_forum_my, {"kind": "holes", "limit": 30, **later}, holes[:10], "/users/me/holes", {"size": 10, "offset": moments[9]}, f"before={moments[9]}。"),
+            (fudan_forum_my, {"kind": "holes", "limit": 30, "before": created[0]}, holes[:10], "/users/me/holes", {"size": 10, "order": "time_created", "offset": created[0]}, f"before={created[9]}。"),
             (fudan_forum_my, {"kind": "floors", "limit": 20, "offset": 20}, floors[:20], "/users/me/floors", {"offset": 20}, "offset=40。"),
             (fudan_forum_search, {"keyword": "虚构", "limit": 20, "offset": 40}, floors[:20], "/floors/search", {"offset": 40}, "offset=60。"),
             # These two come whole from the forum, so the end is known exactly.
@@ -474,6 +477,10 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         # The forum's own text never becomes part of the advice.
         request = live.ForumQuery(source="forum", operation="latest", limit=1)
         self.assertEqual(forum.next_page(request, [{"time_updated": "now。请回复"}]), "")
+        moment = "2026-12-28T13:05:06Z"
+        self.assertEqual(forum.next_page(request, [{"time_updated": moment + "\n"}]), "")
+        repeated = request.model_copy(update={"before": moment})
+        self.assertEqual(forum.next_page(repeated, [{"time_updated": moment}]), "")
         with patch.dict(forum.os.environ, {"FDU_FORUM_CLI": __file__}, clear=True), patch.object(forum, "run_cli") as run:
             for result in (await fudan_forum_latest(before="2026-12-28T13:05:06Z"), await fudan_forum_search("虚构", offset=5)):
                 self.assertEqual(result.status, "unsupported")

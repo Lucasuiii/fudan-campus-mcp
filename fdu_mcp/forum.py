@@ -28,6 +28,7 @@ MAX_POST_TAGS = 10
 MAX_TAG_LEN = 20
 DEFAULT_TAG = "默认"
 ACTIVITY_ORDER = "time_updated"
+MY_HOLES_ORDER = "time_created"
 WHOLE = {"messages", "favorites", "subscriptions"}  # The forum sends these lists whole, the others one page at a time.
 TAGS_CACHE = "tags-cache.json"
 DANKE_CACHE = "danke-courses-cache.json"
@@ -442,7 +443,7 @@ def endpoint(request: live.ForumQuery) -> tuple[str, dict]:
     if request.operation == "subscriptions":
         return "/users/subscriptions", {"length": request.limit, "prefetch_length": 0}
     if request.operation == "my_holes":
-        params = {"size": request.limit, "order": "time_created"}
+        params = {"size": request.limit, "order": MY_HOLES_ORDER}
         return "/users/me/holes", {**params, "offset": request.before} if request.before else params
     if request.operation == "my_floors":
         return "/users/me/floors", {"offset": request.offset, "size": request.limit, "sort": "desc"}
@@ -519,10 +520,10 @@ def next_page(request: live.ForumQuery, rows: list) -> str:
     if len(rows) < request.limit + (request.operation in WHOLE):
         return ""
     if request.operation in {"latest", "my_holes"}:
-        # Sorted by last activity, whatever order was asked for. The next page is what was active before this one.
-        moment = rows[request.limit - 1].get("time_updated")
-        known = isinstance(moment, str) and re.search(live.FORUM_MOMENT, moment)
-        return f" 如需继续查，使用 before={moment}。" if known else ""
+        field = MY_HOLES_ORDER if request.operation == "my_holes" else ACTIVITY_ORDER
+        moment = rows[request.limit - 1].get(field)
+        known = isinstance(moment, str) and re.fullmatch(live.FORUM_MOMENT, moment)
+        return f" 如需继续查，使用 before={moment}。" if known and moment != request.before else ""
     offset = request.offset + request.limit
     return f" 如需继续查，使用 offset={offset}。" if offset <= 2**32 - 1 else ""
 
