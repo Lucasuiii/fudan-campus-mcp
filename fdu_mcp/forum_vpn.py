@@ -217,7 +217,7 @@ def session_status(root):
     }
 
 
-async def sign_in_vpn(context, root):
+async def _acquire_vpn_cookies(root):
     guard = token_file(root).with_name("uis-manual-login-required")
     if guard.exists():
         raise SourceError("login_required", MISSING_VPN)
@@ -229,11 +229,15 @@ async def sign_in_vpn(context, root):
     except (TypeError, ValueError):
         raise SourceError("login_required", MISSING_VPN) from None
     try:
-        cookies = await webvpn_cas.establish(credential)
+        return await webvpn_cas.establish(credential)
     except SourceError as error:
         if error.status == "login_required":
             guard.touch(mode=0o600)
         raise
+
+
+async def sign_in_vpn(context, root):
+    cookies = await _acquire_vpn_cookies(root)
     await context.add_cookies(cookies)
     save_private_json(token_file(root).with_name("gateway-session.json"), cookies)
 
@@ -323,7 +327,8 @@ async def read(path, parameters=None, *, base=FORUM, data=None, post=False):
 
 
 async def picture(path):
-    """One picture from a post, read with the saved WebVPN session."""
+    """Read one picture using the same WebVPN session as forum queries."""
+    campus_gateway.validate_picture_path(path)
     root = browser.state_dir()
 
     async def load(context, _root):
@@ -331,15 +336,25 @@ async def picture(path):
             return await campus_gateway.picture(context, path)
 
     try:
-        try:
-            return await _gateway_request(saved_vpn_cookies(root), load, root)
-        except MalformedCookies:
-            pass
-        except SourceError as error:
-            if error.status != "login_required":
-                raise
-        await read("/messages", {"not_read": "true"})  # Any forum query signs in to WebVPN again when it has to.
-        return await _gateway_request(saved_vpn_cookies(root), load, root)
+        cookies = saved_vpn_cookies(root)
+        if cookies:
+            try:
+                return await _gateway_request(cookies, load, root)
+            except MalformedCookies:
+                pass
+            except SourceError as error:
+                if error.status != "login_required":
+                    raise
+
+        # Reading a usable snapshot does not need the browser profile. Lock
+        # only for renewal so a running login browser does not block reads.
+        with browser.profile_lock() as root:
+            fresh = saved_vpn_cookies(root)
+            if not fresh or fresh == cookies:
+                async with VPN_AUTO_LOCK:
+                    fresh = await _acquire_vpn_cookies(root)
+                    save_private_json(token_file(root).with_name("gateway-session.json"), fresh)
+        return await _gateway_request(fresh, load, root)
     except (browser.BrowserError, BrowserRequired, httpx.HTTPError, OSError, TimeoutError):
         raise SourceError("request_failed", "茶楼图片没有取到，请稍后再试。") from None
 

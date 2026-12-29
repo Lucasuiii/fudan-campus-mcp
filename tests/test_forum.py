@@ -694,11 +694,13 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             for part in parts:
                 yield part
 
-        def answer(status, *parts):
+        def answer(status, *parts, location=None):
             context = AsyncMock()
             context.request.stream_get = Mock(return_value=AsyncMock())
             response = context.request.stream_get.return_value.__aenter__.return_value
-            response.status_code, response.aiter_bytes = status, lambda: chunks(*parts)
+            response.status_code = status
+            response.headers = {'location': location} if location else {}
+            response.aiter_bytes = lambda: chunks(*parts)
             return context
 
         path = "/i/2026/12/01/a-B_9.JPG"
@@ -713,26 +715,76 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(campus_gateway, "PICTURE_MAX_BYTES", 3):
             with self.assertRaisesRegex(SourceError, "上限"):
                 await campus_gateway.picture(answer(200, b"ab", b"cd"), path)
-        for status, expected in ((302, "login_required"), (404, "request_failed")):
-            with self.assertRaises(SourceError) as raised:
-                await campus_gateway.picture(answer(status), path)
+        for status, location, body, expected in (
+            (302, "/login?fixture=1", b"", "login_required"),
+            (302, "https://example.invalid/image.png", b"", "request_failed"),
+            (404, None, b"", "request_failed"),
+            (200, None, b'<html><input type="password"></html>', "login_required"),
+        ):
+            with self.subTest(status=status, location=location), self.assertRaises(SourceError) as raised:
+                await campus_gateway.picture(answer(status, body, location=location), path)
             self.assertEqual(raised.exception.status, expected)
 
-    async def test_picture_signs_in_again_once(self):
+    async def test_picture_renews_shared_webvpn_cookies_without_a_forum_token(self):
+        domain = campus_gateway.VPN_HOST
+        cached = [{"domain": domain, "name": "vpn", "value": "old", "expires": -1}]
+        renewed = [{"domain": domain, "name": "vpn", "value": "new", "expires": -1}]
         expired = SourceError("login_required", "虚构")
-        for outcomes, status in (([expired, b"abc"], None), ([expired, expired], "login_required"), ([httpx.ReadTimeout("虚构")], "request_failed"),
-                                 ([SourceError("unsupported", "虚构")], "unsupported"), ([forum_vpn.MalformedCookies(), b"abc"], None)):
-            with self.subTest(outcomes=outcomes), TemporaryDirectory() as directory, \
-                    patch.object(forum_vpn.browser, "state_dir", return_value=Path(directory)), \
-                    patch.object(forum_vpn, "_gateway_request", AsyncMock(side_effect=outcomes)) as asked, \
-                    patch.object(forum_vpn, "read", AsyncMock()) as renewed:
-                if status is None:
-                    self.assertEqual(await forum_vpn.picture("/i/2026/12/01/a.png"), b"abc")
-                else:
-                    with self.assertRaises(SourceError) as raised:
-                        await forum_vpn.picture("/i/2026/12/01/a.png")
-                    self.assertEqual(raised.exception.status, status)
-                self.assertEqual((asked.await_count, renewed.await_count), (len(outcomes), len(outcomes) - 1))
+        for initial, outcomes, status, renew in (
+            (cached, [b"abc"], None, False),
+            (cached, [expired, b"abc"], None, True),
+            (cached, [expired, expired], "login_required", True),
+            (cached, [forum_vpn.MalformedCookies(), b"abc"], None, True),
+            (cached, [httpx.ReadTimeout("虚构")], "request_failed", False),
+            (cached, [SourceError("unsupported", "虚构")], "unsupported", False),
+            ([], [b"abc"], None, True),
+        ):
+            async def establish(_credential):
+                self.assertTrue(forum_vpn.VPN_AUTO_LOCK.locked())
+                return renewed
+
+            with self.subTest(outcomes=outcomes, initial=initial), TemporaryDirectory() as directory:
+                root = Path(directory)
+                token = forum_vpn.token_file(root)
+                snapshot = token.with_name("gateway-session.json")
+                forum_vpn.save_private_json(snapshot, initial)
+                with (
+                    patch.object(forum_vpn.browser, "state_dir", return_value=root),
+                    patch.object(forum_vpn, "_gateway_request", AsyncMock(side_effect=outcomes)) as asked,
+                    patch.object(forum_vpn, "read", AsyncMock(side_effect=AssertionError("forum API"))),
+                    patch.object(forum_vpn.credentials, "read_credential",
+                                 return_value=b'{"username":"fixture","password":"fixture"}'),
+                    patch.object(forum_vpn.webvpn_cas, "establish", AsyncMock(side_effect=establish)) as cas,
+                ):
+                    if status is None:
+                        self.assertEqual(await forum_vpn.picture("/i/2026/12/01/a.png"), b"abc")
+                    else:
+                        with self.assertRaises(SourceError) as raised:
+                            await forum_vpn.picture("/i/2026/12/01/a.png")
+                        self.assertEqual(raised.exception.status, status)
+                expected = ([cached] if initial else []) + ([renewed] if renew else [])
+                self.assertEqual([call.args[0] for call in asked.await_args_list], expected)
+                self.assertEqual(cas.await_count, int(renew))
+                self.assertEqual(forum_vpn.saved_vpn_cookies(root), renewed if renew else initial)
+                self.assertFalse(token.exists())
+
+    async def test_picture_uses_cached_cookies_while_profile_is_busy(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(forum_vpn.browser, "state_dir", return_value=root),
+                patch.object(forum_vpn, "saved_vpn_cookies", return_value=[{"name": "fixture"}]),
+                patch.object(forum_vpn.browser, "profile_lock", side_effect=forum_vpn.browser.ProfileBusy) as lock,
+                patch.object(forum_vpn, "_gateway_request", AsyncMock(return_value=b"abc")),
+            ):
+                self.assertEqual(await forum_vpn.picture("/i/2026/12/01/a.png"), b"abc")
+                lock.assert_not_called()
+
+    async def test_picture_rejects_bad_path_before_using_webvpn_state(self):
+        with patch.object(forum_vpn.browser, "state_dir", side_effect=AssertionError("WebVPN state")):
+            with self.assertRaises(SourceError) as raised:
+                await forum_vpn.picture("https://example.invalid/image.png")
+            self.assertEqual(raised.exception.status, "invalid_input")
 
     async def _picture(self, url, connection, read):
         environment = {"FDU_FORUM_CONNECTION": connection, "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}
