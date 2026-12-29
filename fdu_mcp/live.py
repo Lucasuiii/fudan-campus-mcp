@@ -91,6 +91,7 @@ class LibraryQuery(BaseModel):
     source: Literal["library"]
     day: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     area_id: str | None = Field(default=None, pattern=r"^[0-9]{1,16}$")
+    slot_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
     library: str | None = Field(default=None, min_length=1, max_length=100)
     start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")

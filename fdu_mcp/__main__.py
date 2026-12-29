@@ -35,6 +35,7 @@ ClassroomDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ClassroomPeriod = Annotated[StrictInt, Field(ge=1, le=30)]
 ClassroomClock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 LibraryArea = Annotated[str, Field(pattern=r"^[0-9]{1,16}$")]
+LibrarySlot = Annotated[str, Field(pattern=r"^[0-9]{1,20}$", description="图书馆时段查询返回的 slot_id。")]
 LibraryLimit = Annotated[StrictInt, Field(ge=1, le=100)]
 VenueId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$", description="体育场馆查询返回的场馆 ID 或预约号。")]
 CanvasCourse = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,17}$")]
@@ -378,12 +379,12 @@ async def fudan_elearning_assignment_detail(
 async def fudan_library_seats(
     day: ClassroomDay, area_id: LibraryArea | None = None, library_name: ForumKeyword | None = None,
     start_time: ClassroomClock | None = None, end_time: ClassroomClock | None = None,
-    limit: LibraryLimit = 30,
+    limit: LibraryLimit = 30, slot_id: LibrarySlot | None = None,
 ) -> library.Result:
-    """查图书馆普通座位。仅传日期可列出馆、楼层和区域 ID，library_name 可筛馆。加区域 ID 查开放时段，再传完整时段查可选座号。时刻使用北京时间。"""
+    """查图书馆普通座位。仅传日期可列出馆、楼层和区域 ID，library_name 可筛馆。加区域 ID 查开放时段，再传完整时段查可选座号。已开始时段的起点可能随当前时间前移，可同时传返回的 slot_id 跟踪同一时段。时刻使用北京时间。"""
     return await library.query(live.LibraryQuery(
         source="library", day=day, area_id=area_id, library=library_name,
-        start_time=start_time, end_time=end_time, limit=limit,
+        start_time=start_time, end_time=end_time, limit=limit, slot_id=slot_id,
     ))
 
 
@@ -392,13 +393,14 @@ async def fudan_library_seats(
 async def fudan_library_book_seat(
     day: ClassroomDay, area_id: LibraryArea, start_time: ClassroomClock, end_time: ClassroomClock,
     seat: ForumKeyword | None = None, confirm: StrictBool = False, any_seat: StrictBool = False,
+    slot_id: LibrarySlot | None = None,
 ) -> library.Result:
-    """提交一条真实的普通座位预约。先核对学校提供的完整可约时段，再取得用户对馆、区域、日期、北京时间时段及座号的明确授权，才传 confirm=true。用户授权该区域和时段内任意一个空座时，传 any_seat=true 并省略 seat，由服务端实时选择一个。两种模式互斥，只提交一次。结果未知时先核对学校预约记录。"""
+    """提交一条真实的普通座位预约。先核对学校提供的完整可约时段，再取得用户对馆、区域、日期、北京时间时段及座号的明确授权，才传 confirm=true。若要跟踪已开始时段随当前时间前移的起点，请同时传用户所确认时段的 slot_id。用户授权该区域和时段内任意一个空座时，传 any_seat=true 并省略 seat，由服务端实时选择一个。两种模式互斥，只提交一次。结果未知时先核对学校预约记录。"""
     if (seat is not None) == any_seat:
         return library.Result(status="invalid_input", message="请指定 seat，或明确选择 any_seat=true（二选一）。")
     return await library.query(live.LibraryQuery(
         source="library", day=day, area_id=area_id, start_time=start_time,
-        end_time=end_time, seat=seat, any_seat=any_seat, confirm=confirm,
+        end_time=end_time, seat=seat, any_seat=any_seat, confirm=confirm, slot_id=slot_id,
     ))
 
 
