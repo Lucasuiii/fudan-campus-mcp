@@ -1,13 +1,14 @@
 """体育场馆预约任务：登记 → 06:56 预热 → 07:00 抢场 → 回写结果。
 
-MCP 侧只做登记/查询/撤销，秒级返回；真正抢场由 systemd timer 在 06:56:30 拉起
-``python -m fdu_mcp.grab --due`` 的短进程完成，跑完即退，不常驻。
+MCP 侧只做登记/查询/撤销，秒级返回；真正抢场由系统定时任务在 06:56:30 拉起
+``python -m fdu_mcp.grab --due`` 的短进程完成，跑完即退，不常驻。定时任务要自行配置，
+见 deploy/venue.md「定时抢场」；没配置时登记了也不会执行，登记结果会如实提示。
 
-分工的理由：这台机器只有 936 MiB 内存，常驻一个保温的 Chromium 要多吃 400 MiB；
+分工的理由：低内存主机常驻一个保温的 Chromium 要多吃数百 MiB；
 而预热真正值钱的只是「07:00 前跑完瑞数质询、确认登录态」，提前三分钟起进程就够。
 
 时区：全部用 Asia/Shanghai 的 aware datetime 计算，再转绝对时间戳。服务器本身跑在
-US/Eastern 也不会算错——这一点必须显式处理，否则「07:00」会变成北京时间 20:00。
+其他时区也不会算错——这一点必须显式处理，否则「07:00」会偏移。
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import statistics
 import time
 import urllib.error
@@ -27,8 +29,9 @@ import urllib.request
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import browser, venue
 from .parsers import TZ as SHANGHAI
@@ -36,6 +39,9 @@ from .parsers import SourceError
 
 OPEN_AT = (7, 0, 0)                 # 每天 07:00 放号
 RELEASE_DAYS_AHEAD = 2              # 07:00 放的是「今天 + 2 天」的号
+PREWARM_SECONDS = 210
+SCAN_EARLY_SECONDS = 900
+SCAN_LATE_SECONDS = 120
 CLOCK_SOURCES = ("https://www.baidu.com/", "https://www.qq.com/", "https://www.aliyun.com/")
 
 BURST_SECONDS = 12                  # 已废弃，保留常量避免旧配置引用报错
@@ -45,33 +51,23 @@ WINDOW_SECONDS = 180                # 兜底循环的总窗口
 EARLY_MS = 150
 STOP_AFTER_SAME_ERROR = 8
 
-# 首发精度控制：预取载荷后只发一次 POST，按「纯网络往返」的一半反推发出时刻，
-# 目标是让 POST 落在放号之后 10ms 左右（用户要求 ≤30ms）。
-#
-# 注意不能用读取日历那次的 rtt：日历接口服务端要算，实测 0.4~1.0s，用它的一半
-# 会把发出时刻定得太早（实测提前了 356ms）。网络往返要用轻量 HEAD 单独量。
 ARRIVE_MS = 10
 MIN_LEAD_MS = 0
 MAX_LEAD_MS = 800
 RTT_SAMPLES = 5
 
-# 放号后这么久还没抢到就收手（用户要求 15 秒）
 SOLD_OUT_SECONDS = 15
 
-# 首发之后的重试时点（相对放号时刻的秒数）。刻意稀疏：
-# 实测连续 6 次快速提交就会触发「点击太频繁了」，之后 60 多秒全是「前方拥挤请稍后再试」。
 RETRY_SCHEDULE = (0.5, 2.5, 6.0, 10.0, 14.0)
 CONGESTION_BACKOFF = 5.0
 CONGESTION_HINTS = ("频繁", "拥挤", "稍后再试")
-# 两个任务的首发不能同时打出去：实测间隔 22ms 会被判成「点击太频繁了」。
-# 错开 0.25 秒——第二片落在 +0.26s 左右，仍然很早，但不像连点。
 FIRST_GAP = 0.25
-# 兜底重试与校准共用：两次提交至少隔这么久。多任务并发时也不会一起轰。
 POST_MIN_GAP = 0.60
 
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SPAN_RE = re.compile(r"允许预约时间为：(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
+Phone = Annotated[str, Field(pattern=r"^[0-9]{6,20}$", description="可省略，自动复用已保存的抢场手机号。首次无默认号码或明确换号时才传。")]
 
 LOG = logging.getLogger("fdu_mcp.grab")
 
@@ -84,6 +80,7 @@ class Task(BaseModel):
     day: str                      # 场地使用日期
     venue_name: str
     times: list[str]
+    resolved_venue: str = ""
     phone: str = ""
     status: str = "scheduled"     # scheduled / running / booked / failed / cancelled / unknown
     fire_at: str = ""             # 开始抢的绝对时刻（+08:00）
@@ -124,51 +121,92 @@ def _stamp(moment: datetime) -> str:
     return moment.astimezone(SHANGHAI).isoformat(timespec="seconds")
 
 
+_transaction = ContextVar("grab_transaction", default=None)
+
+
 @contextlib.contextmanager
 def _store_lock():
-    """跨进程互斥：MCP 进程写任务、worker 进程写结果，两边都可能同时动这个文件。"""
-    root_dir().mkdir(parents=True, exist_ok=True)
-    guard = root_dir() / "tasks.lock"
-    deadline = time.time() + 10
-    handle = None
-    while True:
-        try:
-            handle = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if time.time() >= deadline:
-                raise SourceError("request_failed", "预约任务表正在被另一个进程写入，请稍后重试。")
-            time.sleep(0.05)
+    """Serialize cross-process claims and migrate the legacy file atomically."""
+    root = root_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / "tasks.sqlite3"
+    if not path.exists():
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     try:
-        yield
-    finally:
-        if handle is not None:
-            os.close(handle)
-        with contextlib.suppress(OSError):
-            guard.unlink()
+        with contextlib.closing(sqlite3.connect(path, timeout=3)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS events(id TEXT, state TEXT, at TEXT)")
+            token = _transaction.set(db)
+            try:
+                if not db.execute("PRAGMA user_version").fetchone()[0]:
+                    if _store().exists():
+                        rows = json.loads(_store().read_text(encoding="utf-8"))
+                        if not isinstance(rows, list):
+                            raise ValueError
+                        tasks = [Task.model_validate(row) for row in rows]
+                        if len({t.id for t in tasks}) != len(tasks):
+                            raise ValueError
+                        save_tasks(tasks)
+                    db.execute("PRAGMA user_version=1")
+                yield db
+            finally:
+                _transaction.reset(token)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise SourceError("request_failed", "任务库读取或写入失败，请检查原始记录和磁盘。") from exc
 
 
 def load_tasks() -> list[Task]:
-    path = _store()
-    if not path.is_file():
-        return []
-    try:
-        rows = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    tasks = []
-    for row in rows if isinstance(rows, list) else []:
-        with contextlib.suppress(Exception):
-            tasks.append(Task(**row))
-    return tasks
+    db = _transaction.get()
+    if db is None:
+        with _store_lock():
+            return load_tasks()
+    return [Task.model_validate_json(row[0]) for row in db.execute("SELECT payload FROM tasks ORDER BY rowid")]
 
 
 def save_tasks(tasks: list[Task]) -> None:
-    root_dir().mkdir(parents=True, exist_ok=True)
-    temporary = root_dir() / ".tasks.tmp"
-    temporary.write_text(json.dumps([task.model_dump() for task in tasks], ensure_ascii=False,
-                                    indent=2), encoding="utf-8")
-    temporary.replace(_store())
+    db = _transaction.get()
+    if db is None:
+        with _store_lock():
+            return save_tasks(tasks)
+    prior = dict(db.execute("SELECT id, payload FROM tasks"))
+    for task in tasks:
+        payload = task.model_dump_json()
+        if prior.get(task.id) == payload:
+            continue
+        db.execute("INSERT INTO tasks VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                   (task.id, payload))
+        if task.id not in prior or Task.model_validate_json(prior[task.id]).status != task.status:
+            db.execute("INSERT INTO events VALUES(?,?,?)", (task.id, task.status, _stamp(now())))
+
+
+def recover(appointments=None):
+    """Never replay a possibly submitted booking, even if the worker died."""
+    moment = now()
+    with _store_lock():
+        tasks = load_tasks()
+        for task in tasks:
+            previous = task.status
+            if not task.fire_at:
+                continue
+            age = (moment - datetime.fromisoformat(task.fire_at)).total_seconds()
+            if task.status == "scheduled" and age > 120:
+                task.status, task.reason = "expired", "已错过执行窗口，未提交。"
+            elif task.status in {"running", "preparing"} and age > 600:
+                task.status, task.reason = "interrupted", "执行中断，请核对学校订单，未重试。"
+            elif task.status not in {"unknown", "interrupted"}:
+                continue
+            if appointments and task.status in {"unknown", "interrupted"} and task.resolved_venue:
+                matches = [(item.id, f"{p.starts_at}-{p.ends_at}") for item in appointments
+                           if item.venue == task.resolved_venue and item.status in {"已预约", "已签到"}
+                           for p in item.periods if p.date == task.day and f"{p.starts_at}-{p.ends_at}" in task.times]
+                if len(matches) == 1:
+                    task.status, task.booking = "booked", matches[0][1]
+                    task.reason = "已通过学校有效订单核实，未重新提交。"
+            if previous == task.status:
+                continue
+            task.updated_at = _stamp(moment)
+        save_tasks(tasks)
 
 
 def claim_tasks(task_ids: set[str]) -> list[Task]:
@@ -195,12 +233,40 @@ def update_task(task_id: str, **changes) -> Task | None:
         for index, task in enumerate(tasks):
             if task.id != task_id:
                 continue
-            if task.status != "running":
+            if task.status not in {"running", "preparing"}:
                 return None
-            tasks[index] = task.model_copy(update={**changes, "updated_at": _stamp(now())})
+            updated = task.model_copy(update=changes)
+            if updated == task:
+                return task
+            tasks[index] = updated.model_copy(update={"updated_at": _stamp(now())})
             save_tasks(tasks)
             return tasks[index]
     return None
+
+
+def clear_history() -> tuple[int, int]:
+    """Return active and unconfirmed counts. Keep the keys needed for order reconciliation."""
+    if not root_dir().exists():
+        return 0, 0
+    recover()
+    with _store_lock() as db:
+        db.execute("""DELETE FROM tasks WHERE json_extract(payload,'$.status')
+                      NOT IN ('scheduled','running','preparing','unknown','interrupted')""")
+        db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM tasks)")
+        kept = load_tasks()
+        pending = [task for task in kept if task.status in {"unknown", "interrupted"}]
+        for task in pending:
+            task.phone = task.booking = ""
+            task.reason = "待核对学校预约记录，未重新提交。"
+        save_tasks(pending)
+        _remember_phone(db, "")  # Do not infer a cleared default from retained active tasks.
+        _store().unlink(missing_ok=True)
+    try:
+        with contextlib.closing(sqlite3.connect(root_dir() / "tasks.sqlite3", timeout=3)) as db:
+            db.execute("VACUUM")        # 不整理的话，删掉的手机号还留在文件的空闲页里
+    except sqlite3.Error as exc:
+        raise SourceError("request_failed", "抢场任务已删除，但任务库文件没有整理完，请稍后重试。") from exc
+    return len(kept) - len(pending), len(pending)
 
 
 # --------------------------------------------------------------------------- 时间
@@ -241,10 +307,44 @@ def resolve_day(text: str, moment: datetime) -> tuple[date, datetime]:
     elif text in {"今天", "today"}:
         target = moment.date()
     elif DAY_RE.match(text):
-        target = date.fromisoformat(text)
+        try:
+            target = date.fromisoformat(text)
+        except ValueError:
+            raise SourceError("invalid_input", "请提供有效的场地日期。") from None
     else:
         raise SourceError("invalid_input", f"看不懂的日期：{text}。用 YYYY-MM-DD 或 auto。")
+    if target <= date.min + timedelta(days=RELEASE_DAYS_AHEAD):
+        raise SourceError("invalid_input", "日期过早。")
     return target, fire_moment(target)
+
+
+# --------------------------------------------------------------------------- 执行器
+
+
+def _scan_table(db):
+    # A single local row. The previous release can still read tasks and events.
+    db.execute("""CREATE TABLE IF NOT EXISTS grab_scan(
+        id INTEGER PRIMARY KEY CHECK(id=1), release TEXT NOT NULL, seen INTEGER NOT NULL)""")
+
+
+def _scan_due() -> list[Task]:
+    """Commit the snapshot boundary before releasing the same lock used by schedule."""
+    with _store_lock() as db:
+        moment = now()
+        release = datetime(moment.year, moment.month, moment.day, *OPEN_AT, tzinfo=SHANGHAI)
+        tasks = due_tasks(at=moment.timestamp())
+        if -SCAN_EARLY_SECONDS <= (moment - release).total_seconds() <= SCAN_LATE_SECONDS:
+            _scan_table(db)
+            db.execute("INSERT OR REPLACE INTO grab_scan VALUES(1,?,?)",
+                       (_stamp(release), int(moment.timestamp())))
+        return tasks
+
+
+def executor_warning(moment: datetime, scan) -> str:
+    if scan and 0 <= moment.timestamp() - scan[1] <= 26 * 3600:
+        return ""
+    return ("注意：最近 26 小时没有检测到定时执行器扫描记录，请核对系统定时任务。"
+            "首次安装或升级后尚未运行时也会出现此提示。参见 deploy/venue.md「定时抢场」。")
 
 
 # --------------------------------------------------------------------------- 登记
@@ -256,7 +356,10 @@ def normalise_times(times: list[str] | None) -> list[str]:
         text = str(item).strip().replace("~", "-").replace("—", "-")
         if not TIME_RE.match(text):
             raise SourceError("invalid_input", f"时段格式不对：{item}（要 HH:MM-HH:MM）")
-        cleaned.append(text)
+        if text[:5] >= text[6:]:
+            raise SourceError("invalid_input", "结束时刻必须晚于开始时刻。")
+        if text not in cleaned:
+            cleaned.append(text)
     if not cleaned:
         raise SourceError("invalid_input", "至少给一个候选时段，如 19:00-20:00。")
     if len(cleaned) > 6:
@@ -264,7 +367,22 @@ def normalise_times(times: list[str] | None) -> list[str]:
     return cleaned
 
 
-def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Plan:
+def _remember_phone(db, phone):
+    db.execute("""CREATE TABLE IF NOT EXISTS grab_contact(
+        id INTEGER PRIMARY KEY CHECK(id=1), phone TEXT NOT NULL)""")
+    db.execute("INSERT OR REPLACE INTO grab_contact VALUES(1,?)", (phone,))
+
+
+def _default_phone(db, tasks):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grab_contact'").fetchone():
+        row = db.execute("SELECT phone FROM grab_contact WHERE id=1").fetchone()
+        return row[0] if row and re.fullmatch(r"[0-9]{6,20}", row[0]) else ""
+    # Pre-upgrade stores have no preference. Never guess between multiple numbers.
+    numbers = {t.phone for t in tasks if re.fullmatch(r"[0-9]{6,20}", t.phone)}
+    return numbers.pop() if len(numbers) == 1 else ""
+
+
+def schedule(day: str, venue_name: str, times: list[str], phone: str | None = None) -> Plan:
     moment = now()
     if not (venue_name or "").strip():
         return Plan(status="invalid_input", message="请给场馆名，如「江湾 羽毛球」。")
@@ -274,43 +392,133 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
     except SourceError as error:
         return Plan(status="invalid_input", message=str(error))
 
-    if fire <= moment - timedelta(minutes=1):
+    if fire <= moment + timedelta(seconds=PREWARM_SECONDS):
         return Plan(status="invalid_input", day=target.isoformat(), fire_at=_stamp(fire),
-                    message=(f"{target.isoformat()} 已经过了放号时刻（{_stamp(fire)}）。"
+                    message=(f"{target.isoformat()} 已进入或错过定时调度窗口，放号时刻为（{_stamp(fire)}）。"
                              f"07:00 放的是 T+{RELEASE_DAYS_AHEAD} 的号；"
-                             f"要抢下一批就传 day=auto。"))
+                             f"请指定之后的放号批次。"))
+    if phone is not None and not re.fullmatch(r"[0-9]{6,20}", phone):
+        return Plan(status="invalid_input", message="请提供有效的联系手机号，学校预约表单必填。")
 
     task = Task(
         id="g-" + secrets.token_hex(3),
         day=target.isoformat(),
         venue_name=str(venue_name).strip(),
         times=slots,
-        phone=(phone or "").strip(),
+        phone=phone or "",
         fire_at=_stamp(fire),
-        prewarm_at=_stamp(fire - timedelta(seconds=150)),
+        prewarm_at=_stamp(fire - timedelta(seconds=PREWARM_SECONDS)),
         created_at=_stamp(moment),
         updated_at=_stamp(moment),
     )
-    with _store_lock():
-        tasks = [item for item in load_tasks() if item.status != "cancelled"]
+    with _store_lock() as db:
+        # The clock may cross the cutoff while waiting for another writer.
+        # An early scanner (e.g. launchd) may already have finished this batch.
+        moment = now()
+        _scan_table(db)
+        scan = db.execute("SELECT release,seen FROM grab_scan WHERE id=1").fetchone()
+        if fire <= moment + timedelta(seconds=PREWARM_SECONDS) or (scan and scan[0] == task.fire_at):
+            return Plan(status="invalid_input", day=task.day, fire_at=task.fire_at,
+                        message="本批登记已截止或执行器已完成扫描，未新增任务。请先查任务状态。")
+        warning = executor_warning(moment, scan)
+        tasks = load_tasks()
+        contact = phone or _default_phone(db, tasks)
+        missing = "没有唯一可复用的手机号。请提供一次联系手机号，之后可省略。"
+        for item in tasks:
+            if item.day != task.day or item.status not in {"scheduled", "running", "preparing", "booked", "unknown", "interrupted"}:
+                continue
+            if item.venue_name.split() == task.venue_name.split() and item.times == slots:
+                if item.status == "scheduled":
+                    if not item.phone.strip():
+                        if not contact:
+                            return Plan(status="invalid_input", task_id=item.id, message=missing)
+                        item.phone = contact
+                        item.updated_at = _stamp(moment)
+                        save_tasks(tasks)
+                        _remember_phone(db, contact)
+                        return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
+                                    prewarm_at=item.prewarm_at, message=f"已为原任务补填手机号，未重复登记。{warning}")
+                    if phone is not None and item.phone != phone:
+                        return Plan(status="invalid_input", task_id=item.id, day=item.day, fire_at=item.fire_at,
+                                    message="已有任务的手机号不同，未覆盖。如需更换，请先撤销原任务再登记。")
+                else:
+                    warning = ""
+                return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
+                            message=f"已有相同任务（{item.status}），未重复登记。{warning}")
+            if any(a[:5] < b[6:] and b[:5] < a[6:] for a in item.times for b in slots):
+                return Plan(status="invalid_input", task_id=item.id, message="与已有任务时段冲突，请先核对。")
+        if not contact:
+            return Plan(status="invalid_input", message=missing)
+        task.phone = contact
         tasks.append(task)
         save_tasks(tasks)
+        _remember_phone(db, contact)
 
     return Plan(status="ok", task_id=task.id, day=task.day, fire_at=task.fire_at,
                 prewarm_at=task.prewarm_at,
                 message=f"已排 {task.fire_at} 开抢 {task.day} {task.venue_name} "
-                        f"{'、'.join(task.times)}。")
+                        f"{'、'.join(task.times)}。{warning}")
+
+
+@contextlib.contextmanager
+def readonly_store(root):
+    """A consistent committed snapshot, without a migration or a writer lock."""
+    path = root / "tasks.sqlite3"
+    if path.is_file():
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                yield db
+                return
+    yield None
+
+
+def legacy_tasks(root):
+    path = root / "tasks.json"
+    if not path.is_file():
+        return []
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list):
+        raise ValueError("Invalid legacy data")
+    tasks = [Task.model_validate(row) for row in rows]
+    if len({t.id for t in tasks}) != len(tasks):
+        raise ValueError("Duplicate task")
+    return tasks
 
 
 def overview(task_id: str | None = None, keep: int = 10) -> Overview:
-    tasks = load_tasks()
+    root = root_dir()
+    try:
+        with readonly_store(root) as db:
+            if db is None:
+                tasks = legacy_tasks(root)
+            else:
+                if task_id:
+                    rows = db.execute("SELECT payload FROM tasks WHERE id=?", (task_id,))
+                else:
+                    rows = db.execute("""SELECT payload FROM tasks
+                        ORDER BY json_extract(payload,'$.created_at') DESC, rowid LIMIT ?""", (max(1, keep),))
+                tasks = [Task.model_validate_json(row[0]) for row in rows]
+    except (sqlite3.Error, OSError, ValueError):
+        return Overview(status="request_failed", message="任务库暂时无法读取，未修改任何任务。")
     if task_id:
         found = [item for item in tasks if item.id == task_id]
         return Overview(status="ok" if found else "empty", tasks=found,
-                        message="任务状态。" if found else f"没有任务 {task_id}。")
+                        message="任务状态。" + missed_note(found) if found else f"没有任务 {task_id}。")
     recent = sorted(tasks, key=lambda item: item.created_at, reverse=True)[:max(1, keep)]
     return Overview(status="ok" if recent else "empty", tasks=recent,
-                    message="最近的预约任务。" if recent else "还没有登记过预约任务。")
+                    message="最近的预约任务。" + missed_note(recent) if recent else "还没有登记过预约任务。")
+
+
+def missed_note(tasks: list[Task]) -> str:
+    """Reading never rewrites a task, so an unclaimed one still says scheduled after its release."""
+    latest = now() - timedelta(seconds=SCAN_LATE_SECONDS)
+    missed = [task.id for task in tasks if task.status == "scheduled" and task.fire_at
+              and datetime.fromisoformat(task.fire_at) < latest]
+    if not missed:
+        return ""
+    return (f"{'、'.join(missed)} 已过放号时刻仍未执行，没有提交预约。"
+            "请按 deploy/venue.md「定时抢场」检查系统定时任务。")
 
 
 def cancel(task_id: str) -> Plan:
@@ -375,10 +583,7 @@ _last_post_at = 0.0
 
 
 async def _pace_post(gap: float = POST_MIN_GAP) -> None:
-    """按最小间隔排队发提交，避免「点击太频繁了」。
-
-    首发用较小的 FIRST_GAP 错开（既不像连点、又尽量早），兜底与校准用 POST_MIN_GAP。
-    """
+    """按最小间隔排队发提交，避免「点击太频繁了」。"""
     global _last_post_at
     async with _post_lock:
         left = gap - (time.time() - _last_post_at)
@@ -424,6 +629,11 @@ def _profile(timeout: float = 120.0):
 def _pick(venues, name: str):
     words = [word for word in str(name).split() if word]
     matched = [item for item in venues if all(word in item.name for word in words)]
+    exact = [item for item in matched if item.name == name]
+    if len(exact) == 1:
+        return exact[0]
+    if len(matched) > 1:
+        raise SourceError("invalid_input", "匹配多个场馆，请指定全名：" + "、".join(v.name for v in matched[:8]))
     return matched[0] if matched else None
 
 
@@ -446,8 +656,6 @@ def network_rtt(samples: int = RTT_SAMPLES) -> float:
     return statistics.median(values)
 
 
-# 在页面里用同源 fetch 量往返：连接是浏览器已经建好的 keep-alive，
-# 和真正提交 POST 走同一条路径，比新建 TLS 的 HEAD 更准。
 RTT_SCRIPT = """async () => {
     const started = performance.now();
     try {
@@ -526,10 +734,7 @@ async def _resolve_unknown(page, task: Task, target, slot_text: str) -> Task:
 
 
 async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
-    """预取载荷后直接提交，省掉 venue.book 里那次多余的日历 GET。
-
-    载荷组装与 venue.book 完全一致，只是把 courts/slot 用预取快照传进来。
-    """
+    """预取载荷后直接提交，省掉 venue.book 里那次多余的日历 GET。"""
     wanted = set(slot.free_courts)
     court_ids = [int(court.id) if court.id.isdigit() else court.id
                  for court in courts if court.name in wanted]
@@ -564,8 +769,30 @@ async def _fast_book(page, target_venue, day: str, slot, courts, phone: str):
     return "rejected", message, ""
 
 
-async def _attempt(page, target_venue, day: str, times: list[str], phone: str, dry: bool = False):
+class _TaskClosed(Exception):
+    pass
+
+
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _definitive_unsent(error: BaseException) -> bool:
+    return (
+        isinstance(error, venue.ruishu.PreSendError)
+        or (isinstance(error, venue.RequestRejected) and error.status_code == 412)
+    )
+
+
+async def _attempt(page, target_venue, day: str, times: list[str], phone: str, dry: bool = False,
+                   *, task_id: str | None = None, deadline: float | None = None,
+                   offset: float = 0.0):
+    def check_deadline() -> None:
+        if deadline is not None and (time.time() + offset) >= deadline:
+            raise _DeadlineExceeded()
+
     _before_submit()
+    check_deadline()
     _, slots = await venue.calendar(page, target_venue.id, day)
     index = {(slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")): slot
              for slot in slots}
@@ -582,8 +809,26 @@ async def _attempt(page, target_venue, day: str, times: list[str], phone: str, d
         if dry:
             return ("dry_ok",
                     f"{text} 有 {slot.free_count}/{slot.total} 片空位，dry-run 未提交", text)
+        check_deadline()
         await _pace_post()
-        result = await venue.book(page, target_venue, slot, day, phone, before_submit=_before_submit)
+        check_deadline()
+
+        def before_submit():
+            _before_submit()
+            check_deadline()
+            if task_id is not None and not update_task(task_id, status="preparing", reason="正在提交预约"):
+                raise _TaskClosed()
+
+        try:
+            result = await venue.book(page, target_venue, slot, day, phone, before_submit=before_submit)
+        except (venue.RateLimited, _TaskClosed, _DeadlineExceeded):
+            raise
+        except SourceError as error:
+            if error.status == "login_required" or _definitive_unsent(error):
+                raise
+            return "booking_unknown", str(error), text
+        except Exception as error:
+            return "booking_unknown", f"{type(error).__name__}: {error}", text
         return result.status, result.message, text
     return "full", "；".join(seen) or "目标时段都不在可约列表里", ""
 
@@ -600,20 +845,22 @@ class _Prepared:
         self.fire_ts = fire_ts
 
 
-async def _prepare(page, task: Task, venues) -> _Prepared | None:
-    """放号前把场地 ID、时段 ID 和日历快照一次取好。
-
-    老师提前占掉的场地在快照里已经被排除，所以这里拿到的 court id 就是 07:00
-    会放出来的那几片——payload 在放号前就是准的，不需要等开号后再读一次。
-    """
+async def _prepare(page, task: Task, venues, calendars=None) -> _Prepared | None:
+    """放号前把场地 ID、时段 ID 和日历快照一次取好。"""
     target_venue = _pick(venues, task.venue_name)
     if target_venue is None:
         update_task(task.id, status="failed", reason=f"找不到场馆「{task.venue_name}」")
         return None
 
-    update_task(task.id, status="running", reason="预热完成，正在预取载荷")
+    update_task(task.id, status="preparing", resolved_venue=target_venue.name, reason="预热完成，正在预取载荷")
     fetch_started = time.time()
-    courts, slots = await venue.calendar(page, target_venue.id, task.day)
+    key = (target_venue.id, task.day)
+    if calendars is not None and key in calendars:
+        courts, slots = calendars[key]
+    else:
+        courts, slots = await venue.calendar(page, *key)
+        if calendars is not None:
+            calendars[key] = courts, slots
     fetch_rtt = time.time() - fetch_started
     slot_text, slot = _target_slot(slots, task.times)
     fire_ts = datetime.fromisoformat(task.fire_at).timestamp()
@@ -624,55 +871,13 @@ async def _prepare(page, task: Task, venues) -> _Prepared | None:
     return _Prepared(task, target_venue, courts, slot, slot_text, fire_ts)
 
 
-async def _calibrate(page, prep: _Prepared, offset: float,
-                     earliest_fire: float) -> float | None:
-    """放号前打两发同样的 POST（必然被拒），用同类型请求的真实往返定提前量。
-
-    两发是必须的：第一发要现场生成瑞数动态后缀，实测 0.72s，第二发才回到 0.31s。
-    只取一发会把提前量算成 0.35s，反而早到 200ms。
-    """
-    if (time.time() + offset) > earliest_fire - 12.0:
-        return None
-
-    samples = []
-    for index in range(2):
-        try:
-            await _pace_post()
-            started = time.time()
-            status, message, _ = await _fast_book(
-                page, prep.target_venue, prep.task.day, prep.slot, prep.courts, prep.task.phone)
-            rtt = time.time() - started
-            LOG.info("%s 校准 POST #%d 往返 %.3fs（%s）", prep.task.id, index + 1, rtt,
-                     message[:24])
-            if status == "booking_unknown":
-                await _resolve_unknown(page, prep.task, prep.target_venue, prep.slot_text)
-                return None
-            if status == "ok":
-                update_task(prep.task.id, status="booked", booking=prep.slot_text,
-                            reason=f"校准那一发就已经订到了：{prep.slot_text}。{message}")
-                return None
-            if status == "login_required":
-                update_task(prep.task.id, status="failed",
-                            reason=f"登录态失效，需要人工 login --venue。（{message}）")
-                return None
-            if any(hint in message for hint in CONGESTION_HINTS):
-                LOG.warning("%s 校准触发限流，放弃校准，改用 fetch 往返", prep.task.id)
-                return None
-            samples.append(rtt)
-        except venue.RateLimited:
-            _mark_rate_limited()
-            return None
-        except Exception as error:
-            LOG.warning("%s 校准失败（忽略）：%s", prep.task.id, error)
-            return None
-        await asyncio.sleep(1.0)
-    return min(samples) if samples else None
-
-
 async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
                         offset: float, dry: bool = False) -> Task:
     task, target_venue = prep.task, prep.target_venue
     courts, slot, slot_text, fire_ts = prep.courts, prep.slot, prep.slot_text, prep.fire_ts
+
+    deadline = fire_ts + SOLD_OUT_SECONDS
+    status, message = "unavailable", "已过重试窗口，未提交"
 
     # ---- 首发：单次 POST，落在放号后 ARRIVE_MS 左右
     if slot is not None:
@@ -684,10 +889,21 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
                 reason=(f"dry-run 命中：{slot_text}（网络 rtt {lead_rtt * 1000:.0f}ms，"
                         f"发出 {sent - fire_ts:+.3f}s，预计落地 "
                         f"{sent - fire_ts + lead_rtt / 2:+.3f}s）")) or task
+        if sent >= deadline:
+            return update_task(task.id, status="failed",
+                               reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
         try:
             await _pace_post(FIRST_GAP)
+            if (time.time() + offset) >= deadline:
+                return update_task(task.id, status="failed",
+                                   reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
+            if not update_task(task.id, status="preparing", reason="正在提交首发预约"):
+                return next((item for item in load_tasks() if item.id == task.id), task)
             post_started = time.time()
             sent = time.time() + offset
+            if sent >= deadline:
+                return update_task(task.id, status="failed",
+                                   reason=f"已过重试窗口（{SOLD_OUT_SECONDS} 秒），未提交首发预约") or task
             status, message, hit = await _fast_book(page, target_venue, task.day,
                                                     slot, courts, task.phone)
             post_rtt = time.time() - post_started
@@ -695,6 +911,12 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
             _mark_rate_limited()
             return update_task(task.id, status="failed", reason=str(error)) or task
         except Exception as error:
+            if isinstance(error, SourceError) and error.status == "login_required":
+                return update_task(task.id, status="failed",
+                                   reason=f"登录态失效，需要人工 login --venue。（{error}）") or task
+            if not _definitive_unsent(error):
+                LOG.warning("%s 首发异常（%s），转为核对预约记录", task.id, type(error).__name__)
+                return await _resolve_unknown(page, task, target_venue, slot_text)
             post_rtt = 0.0
             status, message, hit = "request_failed", f"{type(error).__name__}: {error}", slot_text
         landed = sent - fire_ts + lead_rtt / 2
@@ -715,36 +937,45 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
         if status == "rejected" and "未结束的预约" in message:
             return update_task(task.id, status="failed",
                                reason=f"账号已有未结束的预约，未提交。（{message}）") or task
-        # 其余（不可预约 / 被抢光 / 网络抖动）交给下面的轮询兜底
     else:
         await _wait_for(fire_ts, offset)
 
-    # ---- 兜底轮询：刻意稀疏。实测连发 6 次就会被「点击太频繁了」限流，
-    #      之后 60 多秒全是「前方拥挤请稍后再试」，反而把窗口浪费掉。
-    deadline = fire_ts + SOLD_OUT_SECONDS
     same_error, last_error = 0, None
     number = 0
     extra_delay = 0.0
 
     for scheduled in RETRY_SCHEDULE:
         target_at = fire_ts + scheduled + extra_delay
-        while (time.time() + offset) < target_at:
-            left = target_at - (time.time() + offset)
+        now_ts = time.time() + offset
+        if target_at >= deadline or now_ts >= deadline:
+            break
+        while now_ts < target_at:
+            left = target_at - now_ts
             await asyncio.sleep(min(0.2, max(0.01, left)))
-        if (time.time() + offset) >= deadline:
+            now_ts = time.time() + offset
+            if now_ts >= deadline:
+                break
+        if now_ts >= deadline:
             break
 
         number += 1
-        started = time.time() + offset
+        started = now_ts
         try:
             status, message, hit = await _attempt(page, target_venue, task.day,
-                                                  task.times, task.phone, dry)
+                                                  task.times, task.phone, dry,
+                                                  task_id=task.id, deadline=deadline,
+                                                  offset=offset)
+        except _DeadlineExceeded:
+            number -= 1
+            break
+        except _TaskClosed:
+            return next((item for item in load_tasks() if item.id == task.id), task)
         except venue.RateLimited as error:
             _mark_rate_limited()
             return update_task(task.id, status="failed", reason=str(error)) or task
         except SourceError as error:
             status, message, hit = getattr(error, "status", "request_failed"), str(error), ""
-        except Exception as error:              # 浏览器偶发错误不该中断整场
+        except Exception as error:
             status, message, hit = "request_failed", f"{type(error).__name__}: {error}", ""
 
         LOG.info("%s #%03d %+7.3fs %-12s %s", task.id, number, started - fire_ts,
@@ -769,7 +1000,6 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
             return update_task(task.id, status="failed",
                                reason=f"账号已有未结束的预约，未提交。（{message}）") or task
 
-        # 被限流：额外退避，别把剩下的窗口全烧在 412 上
         if any(hint in message for hint in CONGESTION_HINTS):
             extra_delay += CONGESTION_BACKOFF
             LOG.warning("%s 触发限流，退避 %.0f 秒", task.id, CONGESTION_BACKOFF)
@@ -801,19 +1031,46 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
 async def execute(tasks: list[Task], dry: bool = False) -> None:
     # Both --due and --task are only suggestions until the store grants a claim.
     claimed = await asyncio.to_thread(claim_tasks, {task.id for task in tasks})
+    valid = []
+    for task in claimed:
+        if not re.fullmatch(r"[0-9]{6,20}", task.phone):
+            update_task(task.id, status="failed",
+                        reason="任务缺少有效手机号；未提交预约，请核对后重新登记。")
+        else:
+            valid.append(task)
+    claimed = valid
     if not claimed:
         return
     claimed.sort(key=lambda task: task.fire_at)
     token = _batch_limit.set(asyncio.Event())
+    stage = "校时"
     try:
         offset = clock_offset()
+        stage = "获取浏览器配置锁"
         with _profile() as root:
+            stage = "场馆会话启动"
             await _execute(root, claimed, offset, dry)
     except SourceError as error:
         # Only this worker's claims may be failed. Terminal results are immutable.
         for task in claimed:
             update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
         raise
+    except Exception as error:
+        detail = f"{stage}异常（{type(error).__name__}）"
+        LOG.error("%s", detail)
+        ids = {task.id for task in claimed}
+        with _store_lock():
+            rows = load_tasks()
+            for task in rows:
+                if task.id not in ids or task.status not in {"running", "preparing"}:
+                    continue
+                if task.status == "preparing":
+                    task.status, task.reason = "interrupted", "执行中断，请核对学校订单，未重试。"
+                else:
+                    task.status, task.reason = "failed", f"{detail}，未提交预约。"
+                task.updated_at = _stamp(now())
+            save_tasks(rows)
+        raise SourceError("request_failed", detail) from None
     finally:
         _batch_limit.reset(token)
 
@@ -824,68 +1081,83 @@ async def _execute(root, tasks: list[Task], offset: float, dry: bool = False) ->
             update_task(task.id, status="failed",
                         reason="专用浏览器还没有登录态，先跑 login --venue。")
         return
+    async with venue.lightweight(root) as page:
+        if page is not None:
+            try:
+                started = time.monotonic()
+                venues = await venue.list_venues(page)
+                rtt = time.monotonic() - started
+                # Preflight only. Never restart a batch after entering dispatch.
+                calendars = {}
+                for task in tasks:
+                    selected = _pick(venues, task.venue_name)
+                    if selected and (selected.id, task.day) not in calendars:
+                        calendars[selected.id, task.day] = await venue.calendar(page, selected.id, task.day)
+            except venue.RateLimited:
+                raise
+            except (SourceError, OSError, ValueError, browser.BrowserError):
+                pass
+            else:
+                LOG.info("transport=http")
+                return await _dispatch(page, tasks, venues, offset, dry, rtt, calendars)
     async with browser.browser(root, user_agent=venue.CHROME_UA,
                                extra_args=venue.WAF_ARGS) as context:
         page = await context.new_page()
-        await venue.ready(page, context, root)
-        LOG.info("预约页就绪，登录态有效")
-        venues = await venue.list_venues(page)
-        LOG.info("场馆列表 %d 个", len(venues))
+        api = await venue.authenticated_api(context.request)
+        if not api:
+            await venue.ready(page, context, root)
+            api = await venue.authenticated_api(context.request)
+        await venue.remember_session(context, root)
+        started = time.monotonic()
+        venues = await venue.list_venues(api or page)
+        rtt = time.monotonic() - started if api else await browser_rtt(page)
+        LOG.info("transport=%s", "browser_http" if api else "browser")
+        await _dispatch(api or page, tasks, venues, offset, dry, rtt)
 
-        # 纯网络往返单独量，作为提前量的兜底值
-        lead_rtt = await browser_rtt(page)
-        LOG.info("网络往返（页面内 fetch x%d 中位）= %.3fs", RTT_SAMPLES, lead_rtt)
 
-        # 1) 统一预取：所有任务在放号前把载荷一次备好
-        preps = []
-        for task in tasks:
-            try:
-                prep = await _prepare(page, task, venues)
-            except venue.RateLimited:
-                raise
-            except Exception as error:
-                LOG.exception("任务 %s 预取失败", task.id)
-                update_task(task.id, status="failed", reason=f"预取失败：{error}")
-                prep = None
-            if prep is not None:
-                preps.append(prep)
-        if not preps:
-            return
-
-        earliest = min(prep.fire_ts for prep in preps)
-
-        # 2) 校准一次，所有任务共用（同一台机器、同一条链路）
-        calibration = next((prep for prep in preps if prep.slot is not None), None)
-        if calibration is not None and not dry:
-            measured = await _calibrate(page, calibration, offset, earliest)
-            if measured:
-                lead_rtt = measured
-                LOG.info("按校准往返 %.3fs 定提前量", lead_rtt)
-
-        _before_submit()  # Abort the remaining batch if calibration hit HTTP 429.
-        lead = min(_lead_seconds(lead_rtt), MAX_LEAD_MS / 1000)
-        LOG.info("首发提前量 %.3fs，%d 个任务同时连发", lead, len(preps))
-
-        # 校准那两发有可能已经把某条任务订上了，剔除已是终态的
-        finished = {item.id for item in load_tasks()
-                    if item.status in {"booked", "failed", "dry_ok", "cancelled", "unknown"}}
-        preps = [prep for prep in preps if prep.task.id not in finished]
-        if not preps:
-            return
-
-        # 3) 并发执行：各任务自己等自己的放号时刻，首发互不排队
-        results = await asyncio.gather(
-            *[_run_prepared(page, prep, lead, lead_rtt, offset, dry) for prep in preps],
-            return_exceptions=True)
-        for prep, result in zip(preps, results):
-            if isinstance(result, BaseException):
-                LOG.error("任务 %s 执行失败：%s", prep.task.id, result)
+async def _dispatch(page, tasks, venues, offset, dry, lead_rtt, calendars=None):
+    calendars = {} if calendars is None else calendars
+    LOG.info("场馆列表 %d 个", len(venues))
+    preps = []
+    for task in tasks:
+        try:
+            prep = await _prepare(page, task, venues, calendars)
+        except venue.RateLimited:
+            raise
+        except Exception as error:
+            LOG.exception("任务 %s 预取失败", task.id)
+            update_task(task.id, status="failed", reason=f"预取失败：{error}")
+            prep = None
+        if prep is not None:
+            preps.append(prep)
+    if not preps:
+        return
+    # Use read-only timing. Never send real bookings for calibration.
+    _before_submit()
+    lead = min(_lead_seconds(lead_rtt), MAX_LEAD_MS / 1000)
+    LOG.info("首发提前量 %.3fs，%d 个任务同时连发", lead, len(preps))
+    finished = {item.id for item in load_tasks()
+                if item.status in {"booked", "failed", "dry_ok", "cancelled", "unknown", "interrupted", "expired"}}
+    preps = [prep for prep in preps if prep.task.id not in finished]
+    if not preps:
+        return
+    results = await asyncio.gather(
+        *[_run_prepared(page, prep, lead, lead_rtt, offset, dry) for prep in preps],
+        return_exceptions=True)
+    for prep, result in zip(preps, results):
+        if isinstance(result, BaseException):
+            LOG.error("任务 %s 执行失败：%s", prep.task.id, type(result).__name__)
+            current = next((item for item in load_tasks() if item.id == prep.task.id), None)
+            if current is not None and current.status == "preparing":
+                update_task(prep.task.id, status="interrupted",
+                            reason="执行中断，请核对学校订单，未重试。")
+            else:
                 update_task(prep.task.id, status="failed",
                             reason=f"{type(result).__name__}: {result}")
 
 
-def due_tasks(lead: float = 900.0, late: float = 120.0) -> list[Task]:
-    moment = time.time()
+def due_tasks(lead: float = SCAN_EARLY_SECONDS, late: float = SCAN_LATE_SECONDS, *, at=None) -> list[Task]:
+    moment = time.time() if at is None else at
     picked = []
     for task in load_tasks():
         if task.status != "scheduled" or not task.fire_at:
@@ -912,20 +1184,23 @@ def register(server, *, read_only: bool = False) -> None:
     if not read_only:
         @server.tool(annotations=write_hint)
         async def fudan_venue_grab_schedule(day: str, venue_name: str, times: list[str],
-                                            phone: str | None = None) -> Plan:
-            """登记一个「早上 7 点自动抢场地」的任务并立刻返回，不会等到开抢。day 是场地使用日期：传 auto 表示抢最近一批（想在明天早上抢就传 auto）；也可传 YYYY-MM-DD。times 是候选时段，按顺序尝试，形如 ["19:00-20:00","18:00-19:00"]。"""
-            return schedule(day, venue_name, times, phone or "")
+                                            phone: Phone | None = None) -> Plan:
+            """登记早上 7 点自动抢场任务。明确场地和时段后直接登记，默认省略 phone 复用已存号码，不要重复询问。仅无默认号码或用户明确换号时传入，成功新登记后记住。day 为场地使用日期 YYYY-MM-DD，auto 表示最近一批。times 按顺序尝试，如 ["19:00-20:00"]。若提示未检测到定时执行器，须转告用户。"""
+            return await asyncio.to_thread(schedule, day, venue_name, times, phone)
 
     @server.tool(annotations=read_hint)
     async def fudan_venue_grab_status(task_id: str | None = None) -> Overview:
         """查看已登记的预约任务：排队中／预热中／已抢到／失败原因。不传 task_id 时返回最近 10 条。"""
-        return overview(task_id)
+        result = await asyncio.to_thread(overview, task_id)
+        for task in result.tasks:
+            task.phone = ""
+        return result
 
     if not read_only:
         @server.tool(annotations=write_hint)
         async def fudan_venue_grab_cancel(task_id: str) -> Plan:
             """撤销一个还没开跑（status=scheduled）的预约任务。"""
-            return cancel(task_id)
+            return await asyncio.to_thread(cancel, task_id)
 
     LOG.info("已挂载预约任务工具（read_only=%s）", read_only)
 
@@ -950,8 +1225,13 @@ def main(argv: list[str] | None = None) -> int:
                   f"{task.venue_name}  {'、'.join(task.times)}  {task.reason}")
         return 0
 
-    tasks = ([task for task in load_tasks() if task.id == args.task]
-             if args.task else due_tasks())
+    recover()
+    if args.task:
+        tasks = [task for task in load_tasks() if task.id == args.task]
+    elif args.dry:
+        tasks = due_tasks()
+    else:
+        tasks = _scan_due()
     if not tasks:
         print("没有到点的预约任务。")
         return 0

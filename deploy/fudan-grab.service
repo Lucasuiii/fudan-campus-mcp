@@ -1,0 +1,12 @@
+[Unit]
+Description=Run due Fudan venue booking tasks
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=5
+User=fdu-mcp
+WorkingDirectory=/opt/fudan-course-mcp
+ExecStart=/opt/fudan-course-mcp/.venv/bin/python -m fdu_mcp.grab --due
+TimeoutStartSec=10min
