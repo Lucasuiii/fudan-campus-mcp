@@ -297,3 +297,30 @@ class LastMinute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["outcome"], "cancelled")
         self.assertEqual(state["claimed_at"], self.at.isoformat())
         self.assertEqual(state["primary_outcome"], "unknown")
+
+    async def test_profile_busy_retries_then_succeeds_or_skips(self):
+        from fdu_mcp import browser
+        job = self.prepare()
+        sleeps = []
+
+        async def advance(seconds):
+            sleeps.append(seconds)
+            self.at += timedelta(seconds=seconds)
+
+        with patch.object(fb, "verify", new=AsyncMock(side_effect=[browser.ProfileBusy(), "cancelled"])) as verify:
+            self.assertEqual(await fb.handle(self.root, self.db, job, clock=lambda: self.at, sleep=advance), "cancelled")
+            self.assertEqual(verify.await_count, 2)
+        self.assertEqual(sleeps, [3])
+
+        job2 = self.prepare(replace(self.t, order=999))
+        async def primary_wins(seconds):
+            sleeps.append(seconds)
+            self.at += timedelta(seconds=seconds)
+            with self.db:
+                self.db.execute("UPDATE attempts SET outcome='cancelled' WHERE key=?", (job2.key,))
+
+        sleeps.clear()
+        with patch.object(fb, "verify", new=AsyncMock(side_effect=[browser.ProfileBusy(), "cancelled"])) as verify:
+            self.assertEqual(await fb.handle(self.root, self.db, job2, clock=lambda: self.at, sleep=primary_wins), "skipped")
+            self.assertEqual(verify.await_count, 1)
+        self.assertEqual(sleeps, [3])

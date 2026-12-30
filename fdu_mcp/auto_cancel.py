@@ -210,12 +210,17 @@ async def records(fetch):
     raise ValueError("incomplete reservation list")
 
 
+def _low_memory(runtime):
+    avail = runtime.available_mib()
+    return avail is not None and avail < 450
+
+
 @asynccontextmanager
 async def venue_page(root):
     """Final check and submission must share a live page. Renewal stays in renew_once."""
     from . import browser, runtime, venue
     with browser.profile_lock() as locked:
-        if locked != root or (runtime.available_mib() or 0) < 450:
+        if locked != root or _low_memory(runtime):
             raise browser.ProfileBusy()
         async with browser.browser(root, user_agent=venue.CHROME_UA, extra_args=venue.WAF_ARGS) as ctx:
             page = await ctx.new_page()
@@ -398,10 +403,12 @@ async def process(read, submit, db, unchanged, *, clock=now, sleep=asyncio.sleep
                     outcome = "cancelled" if await submit(target) else "rejected"
             except Exception:
                 # No inline retry. Only a separately armed, reverified fallback can write.
-                return "unknown", len(pending), wake
+                status = "unknown"
+                continue
         with db:
             db.execute("UPDATE attempts SET outcome=? WHERE key=?", (outcome, target.key))
-        status = outcome
+        if status != "unknown":
+            status = outcome
     return status, len(pending), wake
 
 
@@ -498,7 +505,7 @@ async def renew_once(root, source, db):
             if locked != root or stamp(path) != version:
                 return "changed"
             if (protected(at) or protected(at+timedelta(minutes=3))
-                    or (runtime.available_mib() or 0) < 450):
+                    or _low_memory(runtime)):
                 raise browser.ProfileBusy()
             with db:
                 # Only one process may consume a failure. A crash leaves this paused.

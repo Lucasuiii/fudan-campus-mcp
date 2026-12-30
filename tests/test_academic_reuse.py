@@ -83,6 +83,24 @@ class AcademicReuseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(get.await_count, 5)
                 cached.assert_called_once()
 
+    async def test_seed_terms_with_missing_historical_start_date_validates(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "chromium").mkdir()
+            browser.save_routes(root, {"jwgl": browser.JWGL})
+            now = datetime.now(parsers.TZ)
+            monday = now.date() - timedelta(days=now.weekday() + 7)
+            terms = ("7", {
+                "7": dict(nameZh="本学期", startDate=(monday - timedelta(days=1)).isoformat()),
+                "3": dict(nameZh="历史学期"),
+            })
+            scope = public_cache.academic_scope(root)
+            services._seed_terms(root, scope, terms, now)
+            hit = services._validated_terms(root)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit[0][0], "7")
+            self.assertEqual({t.id: t.teaching_start for t in hit[1]}["3"], None)
+
     async def test_semesters_single_parse_and_holiday(self):
         today = datetime.now(parsers.TZ).date()
         monday = today - timedelta(days=today.weekday() + 7)

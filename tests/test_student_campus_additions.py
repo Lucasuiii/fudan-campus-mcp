@@ -119,6 +119,22 @@ class RankViews(unittest.IsolatedAsyncioTestCase):
         self.assertIn("structure_changed", result.message)
         self.assertIsNone(result.official_gpa)
 
+    async def test_empty_grades_preserved_when_rank_fails(self):
+        self.index = "<html></html>"
+        orig_fetch = self.fetch
+
+        async def empty_sheet(ctx, url, referer, **kwargs):
+            if "/sheet/" in url:
+                return json.dumps({"semesterId2studentGrades": {"72": []}})
+            return await orig_fetch(ctx, url, referer, **kwargs)
+
+        with patch.object(student_record.browser, "get_body", empty_sheet):
+            result = await self.run_view("grades", semester_id="72")
+        self.assertEqual(result.status, "empty")
+        self.assertEqual(result.semesters, [])
+        self.assertIn("structure_changed", result.message)
+        self.assertIsNone(result.official_gpa)
+
     async def test_summary_avoids_rank_and_does_not_return_courses(self):
         result = await self.run_view("summary")
         self.assertEqual(len(self.requests), 1)

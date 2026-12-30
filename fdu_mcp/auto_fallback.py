@@ -121,17 +121,21 @@ async def handle(root, db, job, *, clock=ac.now, sleep=asyncio.sleep):
         if delay <= 0:
             break
         await sleep(delay)
-    if not job.within(clock()):
-        return "skipped"
-    try:
-        async with asyncio.timeout(job.deadline - clock().timestamp()):
-            return await verify(root, db, job, clock)
-    except Exception:
-        # Browser teardown can fail after the server replied. Preserve any receipt.
-        row = db.execute("SELECT outcome FROM fallbacks WHERE key=?", (job.key,)).fetchone()
-        if row and row[0] is not None:
-            return row[0]
-        return finish(db, job, "unverified")
+    while True:
+        if not job.within(clock()) or ready_at(db, job) is None:
+            return "skipped"
+        try:
+            async with asyncio.timeout(job.deadline - clock().timestamp()):
+                return await verify(root, db, job, clock)
+        except Exception as exc:
+            # Browser teardown can fail after the server replied. Preserve any receipt.
+            row = db.execute("SELECT outcome FROM fallbacks WHERE key=?", (job.key,)).fetchone()
+            if row and row[0] is not None:
+                return row[0]
+            if type(exc).__name__ == "ProfileBusy" and job.deadline - clock().timestamp() > MARGIN + 5:
+                await sleep(3)
+                continue
+            return finish(db, job, "unverified")
 
 
 async def run(root, apply):

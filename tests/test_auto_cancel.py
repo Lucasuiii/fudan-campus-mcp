@@ -436,6 +436,25 @@ class Execution(unittest.IsolatedAsyncioTestCase):
             renew.assert_not_called()
             self.assertEqual(guard.diagnostics(self.root)["venue"]["status"], "deferred")
 
+    async def test_submit_error_continues_other_targets_and_keeps_wake(self):
+        second, = targets(seat(id="322", name="013"))
+        later, = targets(seat(id="323", name="014", beginTime="2026-12-29 14:05:00", start="14:05"))
+        read = AsyncMock(return_value=[self.target, second, later])
+        self.submit.side_effect = [TimeoutError(), True]
+        status, count, wake = await self.invoke(read)
+        self.assertEqual((status, count, wake), ("unknown", 3, later.due))
+        self.assertEqual(self.submit.await_count, 2)
+        outcomes = dict(self.db.execute("SELECT key, outcome FROM attempts").fetchall())
+        self.assertEqual(outcomes[self.target.key], "unknown")
+        self.assertEqual(outcomes[second.key], "cancelled")
+
+    async def test_monitor_lightweight_treats_missing_or_corrupt_session_as_none(self):
+        async with venue.lightweight(self.root, monitor=True) as client:
+            self.assertIsNone(client)
+        (self.root / venue.SESSION).write_text("{not-json", encoding="utf8")
+        async with venue.lightweight(self.root, monitor=True) as client:
+            self.assertIsNone(client)
+
 
 def closing_connection(root):
     from contextlib import closing

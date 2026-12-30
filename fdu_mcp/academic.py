@@ -19,8 +19,8 @@ LITERAL_TOKEN = re.compile(r"""\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[{}\[\]:,
 
 class Semester(BaseModel):
     id: str
-    name: str | None
-    teaching_start: date | None
+    name: str | None = None
+    teaching_start: date | None = None
     current: bool
     end_date: date | None = None
 

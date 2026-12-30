@@ -793,9 +793,10 @@ async def lightweight(root, *, monitor=False):
                         page = await authenticated_api(api)
                     if page is None and not monitor:
                         (root / SESSION).unlink(missing_ok=True)
-        except (BrowserError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        except BrowserError:
             if monitor:
                 raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
         if page is None:
             await stack.aclose()

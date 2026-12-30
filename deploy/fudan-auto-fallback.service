@@ -9,7 +9,7 @@ ConditionPathExists=/opt/fudan-course-mcp/fdu_mcp/auto_fallback.py
 Type=oneshot
 User=fdu-mcp
 WorkingDirectory=/opt/fudan-course-mcp
-ExecCondition=/bin/sh -c 'test "$$(/usr/bin/systemctl show -p ActiveState --value fudan-grab.service)" = inactive'
+ExecCondition=/bin/sh -c 'case "$$(/usr/bin/systemctl show -p ActiveState --value fudan-grab.service)" in active|activating|reloading) exit 1;; esac'
 ExecStart=/opt/fudan-course-mcp/.venv/bin/python -B -m fdu_mcp.auto_fallback --apply
 UMask=0077
 TimeoutStartSec=125

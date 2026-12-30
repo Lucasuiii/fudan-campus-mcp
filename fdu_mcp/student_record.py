@@ -567,11 +567,11 @@ async def read_grades(context, root, request: live.GradesQuery, *, api_only=Fals
             try:
                 ranks, warnings = await _read_ranks(context, base, referer, student_id, stu_no, names, request)
             except p.SourceError as exc:
-                if not semesters or exc.status == "invalid_input":
+                if semesters is None or exc.status in {"invalid_input", "login_required"}:
                     raise
                 warnings.append(f"官方排名不可用（{exc.status}），已保留成绩单")
             except (browser.BrowserError, OSError, ValueError):
-                if not semesters:
+                if semesters is None:
                     raise
                 warnings.append("官方排名查询连接失败，已保留成绩单")
 
