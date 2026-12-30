@@ -76,30 +76,35 @@ uv run --no-sync python scripts/generate_tools.py --check
 #### `fudan_jw_grades`
 
 - **权限**：只读
-- **说明**：只读查个人本科各学期课程成绩、学分、绩点、加权 GPA，以及官方实时 GPA、院系排名、专业排名与学期区间排名。
+- **说明**：成绩单默认含官方 GPA。按课名或代码查成绩用 course_keyword。summary 看各学期加权绩点和学分，默认省略排名。rank 查累计或指定区间排名。compare 无需其他参数，一次比较上学期、本学期、两学期合并和累计。仅有同年级院系和专业名次。
 
 | 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
 | :--- | :--- | :---: | :--- | :--- |
 | `semester_id` | `string \| null` | 可选 | `null` | 正则 `^[0-9]{1,10}$`；教务学期 ID，默认用课表页默认学期。 |
-| `include_rank` | `boolean` | 可选 | `true` | — |
+| `include_rank` | `boolean \| null` | 可选 | `null` | — |
 | `rank_start_semester` | `string \| null` | 可选 | `null` | 长度 1..40；可选官方排名统计起始学期（如 2025-2026学年1学期、学期ID或 YYYY-MM-DD）；留空时若传了 semester_id 则自动匹配该学期。 |
 | `rank_end_semester` | `string \| null` | 可选 | `null` | 长度 1..40；可选官方排名统计结束学期（如 2025-2026学年2学期、学期ID或 YYYY-MM-DD）。 |
+| `view` | `string` | 可选 | `"grades"` | 枚举：`"grades"`、`"summary"`、`"rank"`、`"compare"` |
+| `course_keyword` | `string \| null` | 可选 | `null` | 长度 1..100 |
 
 #### `fudan_jw_curriculum`
 
 - **权限**：只读
-- **说明**：只读查本人本科培养方案完成情况（各模块要求学分、已获学分、在修学分、尚需学分及明细文本）。
+- **说明**：查培养方案。summary 看方案整体学分进度，modules 查各模块，ongoing 只列学校标为在读的课程，detail 附修读明细。模块可能重叠，不能相加推算毕业资格。
 
-参数：无。
+| 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
+| :--- | :--- | :---: | :--- | :--- |
+| `view` | `string` | 可选 | `"modules"` | 枚举：`"modules"`、`"summary"`、`"ongoing"`、`"detail"` |
 
 #### `fudan_jw_selected_courses`
 
 - **权限**：只读
-- **说明**：读取指定学期个人教务课表中的已排课课程与教学班代码。学分以学校响应为准。
+- **说明**：查本人已排课课程和教师。lesson_id 可直接查大纲。需要学分时传 include_credits=true，program_credits 为培养方案参考学分。
 
 | 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
 | :--- | :--- | :---: | :--- | :--- |
 | `semester_id` | `string \| null` | 可选 | `null` | 正则 `^[0-9]{1,10}$`；教务学期 ID，默认用课表页默认学期。 |
+| `include_credits` | `boolean` | 可选 | `false` | — |
 
 #### `fudan_academic_overview`
 

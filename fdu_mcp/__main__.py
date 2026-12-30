@@ -175,13 +175,17 @@ async def fudan_school_notice_detail(
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_grades(
     semester_id: Semester | None = None,
-    include_rank: StrictBool = True,
+    include_rank: StrictBool | None = None,
     rank_start_semester: Annotated[str, Field(min_length=1, max_length=40, description="可选官方排名统计起始学期（如 2025-2026学年1学期、学期ID或 YYYY-MM-DD）；留空时若传了 semester_id 则自动匹配该学期。")] | None = None,
     rank_end_semester: Annotated[str, Field(min_length=1, max_length=40, description="可选官方排名统计结束学期（如 2025-2026学年2学期、学期ID或 YYYY-MM-DD）。")] | None = None,
+    view: Literal["grades", "summary", "rank", "compare"] = "grades",
+    course_keyword: ForumKeyword | None = None,
 ) -> student_record.GradesResult:
-    """只读查个人本科各学期课程成绩、学分、绩点、加权 GPA，以及官方实时 GPA、院系排名、专业排名与学期区间排名。"""
+    """成绩单默认含官方 GPA。按课名或代码查成绩用 course_keyword。summary 看各学期加权绩点和学分，默认省略排名。rank 查累计或指定区间排名。compare 无需其他参数，一次比较上学期、本学期、两学期合并和累计。仅有同年级院系和专业名次。"""
     return await student_record.query_grades(live.GradesQuery(
         source="grades",
+        view=view,
+        course_keyword=course_keyword,
         semester_id=semester_id,
         include_rank=include_rank,
         rank_start_semester=rank_start_semester,
@@ -190,15 +194,18 @@ async def fudan_jw_grades(
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_curriculum() -> student_record.CurriculumResult:
-    """只读查本人本科培养方案完成情况（各模块要求学分、已获学分、在修学分、尚需学分及明细文本）。"""
-    return await student_record.query_curriculum(live.CurriculumQuery(source="curriculum"))
+async def fudan_jw_curriculum(
+    view: Literal["modules", "summary", "ongoing", "detail"] = "modules",
+) -> student_record.CurriculumResult:
+    """查培养方案。summary 看方案整体学分进度，modules 查各模块，ongoing 只列学校标为在读的课程，detail 附修读明细。模块可能重叠，不能相加推算毕业资格。"""
+    return await student_record.query_curriculum(live.CurriculumQuery(source="curriculum", view=view))
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_selected_courses(semester_id: Semester | None = None) -> academic.Result:
-    """读取指定学期个人教务课表中的已排课课程与教学班代码。学分以学校响应为准。"""
-    return await academic.query(live.AcademicQuery(source="academic", operation="selected", semester_id=semester_id))
+async def fudan_jw_selected_courses(semester_id: Semester | None = None, include_credits: StrictBool = False) -> academic.Result:
+    """查本人已排课课程和教师。lesson_id 可直接查大纲。需要学分时传 include_credits=true，program_credits 为培养方案参考学分。"""
+    return await academic.query(live.AcademicQuery(source="academic", operation="selected",
+                                                   semester_id=semester_id, include_credits=include_credits))
 
 
 @server.tool(annotations=READ_ONLY)

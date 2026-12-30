@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from fdu_mcp import academic, browser, canteen, http_session, live, parsers, services, student_record
+from fdu_mcp import academic, browser, canteen, http_session, live, parsers, public_cache, runtime, services, student_record
 
 
 class AcademicReuseTests(unittest.IsolatedAsyncioTestCase):
@@ -36,6 +36,52 @@ class AcademicReuseTests(unittest.IsolatedAsyncioTestCase):
             result = await student_record._load_student_context(None, None, None)
         self.assertEqual(result[1:], (7, "demo", {"9": "学期"}, ["9"]))
         parse.assert_called_once_with("page")
+
+    async def test_grade_identity_always_live_and_only_term_names_reused(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "chromium").mkdir()
+            browser.save_routes(root, {"jwgl": browser.JWGL})
+            now = datetime.now(parsers.TZ)
+            monday = now.date() - timedelta(days=now.weekday() + 7)
+            terms = ("7", {"7": dict(name="term", nameZh="本学期", unknown="private test value",
+                                     startDate=(monday - timedelta(days=1)).isoformat())})
+            self.addCleanup(runtime.managed.reset, runtime.managed.set(True))
+            ctx = SimpleNamespace(verified_terms=terms)
+            responses = ['{"studentTableVms":[{"id":11,"code":"first-test"}]}',
+                         '{"studentTableVms":[{"id":22,"code":"second-test"}]}']
+            with (patch.object(services, "timetable_page", side_effect=AssertionError("extra term page")),
+                  patch.object(browser, "get_body", side_effect=responses) as fetch):
+                a = await student_record._load_student_context(ctx, None, root)
+                b = await student_record._load_student_context(ctx, None, root)
+            self.assertEqual(a[1:], (11, "first-test", {"7": "本学期"}, ["7"]))
+            self.assertEqual(b[1:], (22, "second-test", {"7": "本学期"}, ["7"]))
+            self.assertEqual(fetch.await_count, 2)
+            raw = (root / public_cache.DATABASE).read_bytes()
+            for private in (b"private test value", b"first-test", b"second-test", b"studentTableVms"):
+                self.assertNotIn(private, raw)
+
+    async def test_record_cache_incomplete_labels_and_refresh_use_live_selection(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "chromium").mkdir()
+            browser.save_routes(root, {"jwgl": browser.JWGL})
+            now = datetime.now(parsers.TZ)
+            monday = now.date() - timedelta(days=now.weekday() + 7)
+            terms = ("7", {"7": dict(name="term", startDate=(monday - timedelta(days=1)).isoformat())})
+            self.addCleanup(runtime.managed.reset, runtime.managed.set(True))
+            ctx = SimpleNamespace()
+            with (patch.object(services, "timetable_terms", return_value=terms) as get,
+                  patch.object(services, "_validated_terms", return_value=(("7", None, 1), [
+                      SimpleNamespace(id="7", name=None)])) as cached):
+                await services.student_terms(ctx, None, browser.JWGL, root)
+                for page, base in [(object(), browser.JWGL), (None, "https://example.edu")]:
+                    await services.student_terms(ctx, page, base, root)
+                await services.student_terms(SimpleNamespace(verified_terms=terms), None, browser.JWGL, root)
+                self.addCleanup(runtime.refreshing.reset, runtime.refreshing.set(True))
+                await services.student_terms(ctx, None, browser.JWGL, root)
+                self.assertEqual(get.await_count, 5)
+                cached.assert_called_once()
 
     async def test_semesters_single_parse_and_holiday(self):
         today = datetime.now(parsers.TZ).date()
