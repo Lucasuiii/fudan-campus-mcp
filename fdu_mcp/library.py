@@ -29,6 +29,9 @@ LIST_PATH = "/reserve/index/list"
 DATE_PATH = "/api/Seat/date"
 SEAT_PATH = "/api/Seat/seat"
 MY_SEAT_PATH = "/api/Member/seat"
+CURRENT_PATH = "/api/index/subscribe"
+RULES_PATH = "/api/index/booking_rules"
+CANCEL_PATH = "/api/Space/cancel"
 AREA_CACHE_TTL = 60
 AREA_CACHE_LIMIT = 16
 PRECHECK_SECONDS = 2.0
@@ -272,7 +275,7 @@ def save_token(root: Path, token: str):
             temporary.unlink(missing_ok=True)
 
 
-async def read_api(client, token: str, path: str, payload):
+async def _api_response(client, token: str, path: str, payload):
     authorization = "bearer" + token
     response = await client.post(
         ORIGIN + path,
@@ -293,6 +296,18 @@ async def read_api(client, token: str, path: str, payload):
     code = str(result["code"])
     if code in {"401", "10001"}:
         raise login_required()
+    return result
+
+
+async def cancel_seat(client, token: str, order_id: str) -> bool:
+    """Same id and success code as the H5 seat record's cancel action. Never retry."""
+    result = await _api_response(client, token, CANCEL_PATH, {"id": order_id})
+    return str(result["code"]) == "1"
+
+
+async def read_api(client, token: str, path: str, payload):
+    result = await _api_response(client, token, path, payload)
+    code = str(result["code"])
     if code != ("0" if path == LIST_PATH else "1"):
         raise SourceError("request_failed", "图书馆座位系统未接受查询。")
     if "data" not in result:
@@ -463,6 +478,11 @@ def receipt_appointment(data, area: Area, request: live.LibraryQuery, submitted_
             id=ident, location=location, seat=seat, day=request.day,
             start_time=start[:5], end_time=finish[:5], status=label,
             status_code=status_code, created_at=created,
+            can_cancel=(str(row.get("status")) in {"1", "2", "9"}
+                        and label in {"预约成功", "已预约", "预约中", "未签到", "待签到"}
+                        and str(row.get("oksign", row.get("cancel"))) == "1"
+                        and row.get("signInTime", "missing") in (None, "")
+                        and row.get("cancelTime", "missing") in (None, "")),
         ))
     return matches[0] if len(matches) == 1 else None
 

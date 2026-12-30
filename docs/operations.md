@@ -1,6 +1,6 @@
 # 运维、诊断与常见问题
 
-[返回 README](../README.md) · [快速开始](quickstart.md) · [客户端接入](clients.md) · [登录与权限安全](authentication.md) · [工具参考](tools.md) · [场馆专项文档](../deploy/venue.md)
+[返回 README](../README.md) · [快速开始](quickstart.md) · [客户端接入](clients.md) · [登录与权限安全](authentication.md) · [工具参考](tools.md) · [场馆专项文档](../deploy/venue.md) · [未签到自动取消](../deploy/auto-cancel.md)
 
 本文档先列出最常用的状态码与排查问题，再简述体育场馆定时抢场风险、近期功能要点、缓存与数据清理，以及 `fudan_system_status` 诊断用法。
 
@@ -93,6 +93,7 @@
 | `public-notices-v1.sqlite3`（上限 1536 KiB / 24 键）、`performance-v2.sqlite3`（上限 1024 KiB / 2000 条 / 30 天） | **保留** |
 | 托管凭据（钥匙串 / DPAPI / `/var/lib/fudan-mcp-secrets/`） | **保留**（需单独执行下述移除命令） |
 | `grab/tasks.sqlite3` | 删除已结束任务、清空默认手机号与遗留 `tasks.json` 并 `VACUUM`；**保留活跃任务（含手机号）及待核对记录（已清手机号）** |
+| `auto-cancel.sqlite3` | **保留**（未签到自动取消与最后一分钟兜底防重账本，详见 [deploy/auto-cancel.md](../deploy/auto-cancel.md)；仅存摘要与状态，保留 7 天） |
 
 需要清除会话时，先关闭专用登录浏览器，再运行 `uv run --no-sync python -m fdu_mcp clear-session --yes`。要同时停用自动登录，请按[凭据托管说明](authentication.md)单独移除对应凭据。
 

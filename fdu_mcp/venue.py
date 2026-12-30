@@ -11,7 +11,7 @@
 """
 import json
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 import logging
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Literal, TypeVar
@@ -367,6 +367,13 @@ async def cancel(page, appointment_id: str) -> Result:
         return Result(status="unavailable", appointment=target, cancelled=False,
                       message="该预约当前不可取消（可能已超过可取消时间）。",
                       appointments=appointments, fetched_at=datetime.now(TZ))
+    return await cancel_details(page, target, detail_ids)
+
+
+async def cancel_details(page, target: Appointment, detail_ids: list[int]) -> Result:
+    """Send only the verified detail IDs. Never expand to the rest of the order."""
+    if not detail_ids or not set(detail_ids) <= {p.detail_id for p in target.periods if p.can_cancel}:
+        raise ValueError("unverified cancellation details")
     text = await page_post(page, APPOINTMENT_CANCEL_PATH, {
         "appointment_id": str(target.id),
         "appointment_detail_id": json.dumps(detail_ids),
@@ -592,7 +599,7 @@ async def wait_auth(page, seconds: float) -> str:
     return state
 
 
-async def ready(page, context, root) -> None:
+async def ready(page, context, root, *, allow_login=True) -> None:
     """打开预约页，等瑞数质询跑完；未登录时走一次预约系统自己的 CAS。"""
     await drop_stale_waf(context)
     for attempt in range(2):
@@ -606,8 +613,11 @@ async def ready(page, context, root) -> None:
                 raise SourceError("request_failed", "预约页打不开，请检查网络或稍后再试。") from None
 
     if await wait_auth(page, 12) == "ok":
-        credentials.reset_attempt(root)
+        if allow_login:
+            credentials.reset_attempt(root)
         return
+    if not allow_login:
+        raise login_required()
 
     # 预约系统有自己的 CAS service（/reservation/api/login/cas），需单独换一次票
     try:
@@ -716,12 +726,13 @@ async def remember_session(context, root):
 class SessionAPI:
     """Ordinary Playwright HTTP requests with no redirects or automatic write retries."""
 
-    def __init__(self, api):
+    def __init__(self, api, *, read_timeout_ms=6000):
         self.api = api
+        self.read_timeout_ms = read_timeout_ms
         self.sent = False
 
     async def get(self, path):
-        response = await self.api.get(ORIGIN + path, timeout=6000, max_redirects=0)
+        response = await self.api.get(ORIGIN + path, timeout=self.read_timeout_ms, max_redirects=0)
         try:
             return response.status, await response.text()
         finally:
@@ -755,7 +766,7 @@ async def authenticated_api(api):
 
 
 @asynccontextmanager
-async def lightweight(root):
+async def lightweight(root, *, monitor=False):
     """Reuse only authenticated sessions, never fall back after dispatch."""
     from contextlib import AsyncExitStack
     from playwright.async_api import async_playwright
@@ -763,16 +774,28 @@ async def lightweight(root):
         page = None
         try:
             state = json.loads((root / SESSION).read_text(encoding="utf8"))
-            if 0 <= time.time() - state["saved"] < 86400:
+            age = time.time() - state["saved"]
+            # A monitor cannot open a login page. Revalidate existing, unexpired
+            # cookies with the school and leave the foreground session untouched.
+            if age >= 0 and (age < 86400 or monitor):
                 cookies = [c for c in state["cookies"] if c["domain"].lstrip(".") == HOST]
+                if monitor:
+                    cookies = [c for c in cookies if c.get("expires", -1) == -1 or c["expires"] > time.time()]
                 if cookies:
                     pw = await stack.enter_async_context(async_playwright())
                     api = await pw.request.new_context(user_agent=CHROME_UA, storage_state={"cookies": cookies, "origins": []})
                     stack.push_async_callback(api.dispose)
-                    page = await authenticated_api(api)
-                    if page is None:
+                    if monitor:
+                        # The monitor always reads the authenticated list first.
+                        # Its envelope already checks login, so omit the duplicate probe.
+                        page = HttpPage(SessionAPI(api, read_timeout_ms=15000))
+                    else:
+                        page = await authenticated_api(api)
+                    if page is None and not monitor:
                         (root / SESSION).unlink(missing_ok=True)
         except (BrowserError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            if monitor:
+                raise
             pass
         if page is None:
             await stack.aclose()
@@ -825,10 +848,13 @@ async def operate(page, request):
 async def read_in_browser(context, root, request: live.VenueQuery) -> Result:
     page = await context.new_page()
     try:
-        api = await authenticated_api(context.request) if hasattr(context, "request") else None
+        # A successful list GET does not establish that standalone POSTs work.
+        # Choose the normal page before any write, never on an uncertain reply.
+        use_api = request.operation not in ("book", "cancel") and hasattr(context, "request")
+        api = await authenticated_api(context.request) if use_api else None
         if not api:
             await ready(page, context, root)
-            api = await authenticated_api(context.request) if hasattr(context, "request") else None
+            api = await authenticated_api(context.request) if use_api else None
         await remember_session(context, root)
         result = await operate(api or page, request)
         result.transport = "browser_http" if api else "browser"
@@ -877,7 +903,7 @@ async def query(request: live.VenueQuery) -> Result:
         with browser.profile_lock() as root:
             if not (root / "chromium").exists():
                 raise login_required()
-            async with lightweight(root) as page:
+            async with (nullcontext(None) if writing else lightweight(root)) as page:
                 if page is not None:
                     try:
                         result = await operate(page, request)
