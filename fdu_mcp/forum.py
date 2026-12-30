@@ -32,6 +32,7 @@ DEFAULT_TAG = "默认"
 ACTIVITY_ORDER = "time_updated"
 MY_HOLES_ORDER = "time_created"
 WHOLE = {"messages", "favorites", "subscriptions"}  # The forum sends these lists whole, the others one page at a time.
+WRITTEN = {"reply", "mention", "favorite"}  # Notices about what somebody else wrote. The others carry the reader's own floor.
 TAGS_CACHE = "tags-cache.json"
 DANKE_CACHE = "danke-courses-cache.json"
 TAGS_CACHE_TTL = 6 * 60 * 60
@@ -55,6 +56,7 @@ class Tag(BaseModel):
 class Message(BaseModel):
     id: int
     message: str = ""
+    anonyname: str | None = None
     description: str | None = None
     truncated: bool = False
     code: str | None = None
@@ -110,7 +112,9 @@ class CourseGroupSummary(BaseModel):
 class Post(BaseModel):
     hole_id: int
     floor_id: int | None = None
+    ranking: int | None = None  # 0 is the post itself, the replies count up from there.
     division_id: int | None = None
+    anonyname: str | None = None  # Made up by the forum, another one in every thread. It never says who somebody is.
     created_at: str | None = None
     updated_at: str | None = None
     tags: list[str] | None = None
@@ -209,14 +213,14 @@ def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[
                 str(entry["name"]) for entry in raw_tags
                 if isinstance(entry, dict) and isinstance(entry.get("name"), str)
             ]
-            items.append(Post(hole_id=row["id"], division_id=row["division_id"],
+            items.append(Post(hole_id=row["id"], division_id=row["division_id"], anonyname=first_floor.get("anonyname"),
                               created_at=row.get("time_created"), updated_at=row.get("time_updated"),
                               tags=tag_names or None, **excerpt(content, MAX_FIRST_FLOOR_TEXT)))
         elif not row.get("deleted"):
             ranking = row.get("ranking")
             is_first = ranking == 0 or (ranking is None and operation == "view" and offset == 0 and index == 0)
             text_limit = MAX_FIRST_FLOOR_TEXT if is_first else MAX_TEXT
-            items.append(Post(hole_id=row["hole_id"], floor_id=row["id"],
+            items.append(Post(hole_id=row["hole_id"], floor_id=row["id"], ranking=ranking, anonyname=row.get("anonyname"),
                               created_at=row.get("time_created"), **excerpt(row["content"], text_limit)))
     return items
 
@@ -313,6 +317,7 @@ def read_messages(payload, limit: int) -> list[Message]:
         out.append(Message(
             id=raw_id,
             message=str(row.get("message") or ""),
+            anonyname=extra.get("anonyname") if str(row.get("code")) in WRITTEN else None,
             description=desc_fields.get("excerpt"),
             truncated=bool(desc_fields.get("truncated")),
             code=str(row["code"]) if row.get("code") is not None else None,

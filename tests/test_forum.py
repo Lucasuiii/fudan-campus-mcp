@@ -116,6 +116,23 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         page2 = forum.read_posts("view", [{"hole_id": 10, "id": 120, "content": long_reply}], 10, offset=20)
         self.assertEqual((len(page2[0].excerpt), page2[0].truncated), (forum.MAX_TEXT, True))
 
+    def test_names_given_in_a_thread_are_kept(self):
+        floors = [{"hole_id": 32, "id": 64 + n, "ranking": n, "anonyname": name, "content": "虚构", "sensitive_detail": "内部字段"}
+                  for n, name in enumerate(("Alice", "Bob", "Alice"))]
+        thread = forum.read_posts("view", floors, 10)
+        self.assertEqual([(post.ranking, post.anonyname) for post in thread], [(0, "Alice"), (1, "Bob"), (2, "Alice")])
+        # Without the first floor nothing claims to be it.
+        rest = forum.read_posts("view", [{**floors[0], "deleted": True}, *floors[1:]], 10)
+        self.assertEqual([post.ranking for post in rest], [1, 2])
+        holes = [{"id": 32, "division_id": 1, "floors": {"first_floor": floors[0], "last_floor": floors[1]}}, {"id": 33, "division_id": 1}]
+        for operation in ("latest", "favorites", "subscriptions", "my_holes"):
+            self.assertEqual([post.anonyname for post in forum.read_posts(operation, holes, 10)], ["Alice", None])
+        # A notice about a changed floor carries the reader's own name, which is not who did it.
+        notices = [{"id": n, "code": code, "data": floors[1]} for n, code in enumerate(("reply", "mention", "favorite", "modify", "report"))]
+        messages = forum.read_messages(notices, 10)
+        self.assertEqual([message.anonyname for message in messages], ["Bob", "Bob", "Bob", None, None])
+        self.assertNotIn("内部字段", "".join(item.model_dump_json() for item in (*thread, *messages)))
+
     async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
         with patch.object(forum, "query", new_callable=AsyncMock) as query:
             await fudan_forum_thread(32)
@@ -290,7 +307,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(forum.fcntl, "danta CLI requires POSIX")
     async def test_search_option_like_keyword_is_data(self):
         mock_reply = json.dumps([
-            {"hole_id": 32, "id": 64, "content": "虚构" * 1200, "anonyname": "内部字段"},
+            {"hole_id": 32, "id": 64, "content": "虚构" * 1200, "anonyname": "Alice", "sensitive_detail": "内部字段"},
             {"hole_id": 32, "id": 65, "content": "已删除", "deleted": True},
         ]).encode()
         with TemporaryDirectory() as directory, patch.object(forum.browser, "state_dir", return_value=Path(directory)), \
@@ -302,7 +319,7 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.call_args.kwargs["umask"], 0o077)
         self.assertEqual(result.status, "ok")
         self.assertEqual(len(result.items), 1)
-        self.assertEqual((result.items[0].hole_id, result.items[0].floor_id), (32, 64))
+        self.assertEqual((result.items[0].hole_id, result.items[0].floor_id, result.items[0].anonyname), (32, 64, "Alice"))
         self.assertTrue(result.items[0].truncated)
         self.assertNotIn("内部字段", result.model_dump_json())
 
