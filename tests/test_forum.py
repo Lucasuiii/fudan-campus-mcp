@@ -14,6 +14,7 @@ from fdu_mcp.__main__ import (
     fudan_forum_course_reviews,
     fudan_forum_divisions,
     fudan_forum_latest,
+    fudan_forum_like,
     fudan_forum_messages,
     fudan_forum_my,
     fudan_forum_post,
@@ -218,6 +219,8 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             context, campus_gateway.FORUM + "/divisions/1/holes",
             method="POST", data={"content": "ok", "tags": [{"name": "默认"}]},
         )
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/floors/64/like/1", method="POST")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/floors/64/like/0", method="POST")
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses")
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/group/1")
         await campus_gateway.fetch(context, campus_gateway.DANKE + "/courses/1/reviews")
@@ -234,10 +237,16 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             ("POST", campus_gateway.FORUM + "/holes"),
             ("POST", campus_gateway.FORUM + "/divisions/0/holes"),
             ("POST", campus_gateway.FORUM + "/divisions/1/holes?bad=1"),
+            ("GET", campus_gateway.FORUM + "/floors/64/like/1"),
+            ("POST", campus_gateway.FORUM + "/floors/64"),
+            ("POST", campus_gateway.FORUM + "/floors/0/like/1"),
+            ("POST", campus_gateway.FORUM + "/floors/64/like/-1"),
+            ("POST", campus_gateway.FORUM + "/floors/64/like/2"),
+            ("POST", campus_gateway.FORUM + "/floors/64/like/1?bad=1"),
         ):
             with self.assertRaises(SourceError):
                 await campus_gateway.fetch(context, target, method=method)
-        self.assertEqual(context.request.fetch.await_count, 14)
+        self.assertEqual(context.request.fetch.await_count, 16)
 
     async def test_gateway_restore_filters_expired_and_other_domains(self):
         active = {"name": "valid", "domain": "webvpn.fudan.edu.cn", "expires": -1}
@@ -881,3 +890,92 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
                 blocks, data = await self._picture(url, connection, read)
                 self.assertEqual((data["status"], [block.type for block in blocks]), (status, ["text"]))
                 self.assertEqual([call.args for call in read.await_args_list], asked)
+
+    async def _like(self, *answers, liked=True):
+        request = live.ForumQuery(source="forum", operation="like", limit=1, floor_id=64, liked=liked, confirm=True)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            forum_vpn.save_token(forum_vpn.token_file(root), {"access": "mock-access", "refresh": "mock-refresh"})
+            with patch.object(campus_gateway, "fetch", AsyncMock(side_effect=answers)) as fetch, \
+                    patch.object(forum_vpn, "remember_vpn", AsyncMock()):
+                result = await forum.read_from_browser(None, root, request)
+        return result, [call.args[1].removeprefix(campus_gateway.FORUM) for call in fetch.await_args_list]
+
+    async def test_like_requires_confirm_and_says_how_the_floor_is_now(self):
+        with patch.object(forum.forum_vpn, "read", AsyncMock()) as sent:
+            blocked = await fudan_forum_like(64)
+        self.assertEqual(blocked.status, "invalid_input")
+        sent.assert_not_called()
+
+        for liked, likes, path, said in ((True, 3, "/floors/64/like/1", "已点赞"), (False, 2, "/floors/64/like/0", "已取消点赞")):
+            floor = {"id": 64, "hole_id": 32, "content": "虚构", "time_created": "t", "like": likes, "liked": liked}
+            with self.subTest(liked=liked), \
+                    patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                    patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                    patch.object(forum.forum_vpn, "read", AsyncMock(return_value=floor)) as sent:
+                result = await fudan_forum_like(64, liked=liked, confirm=True)
+                sent.assert_awaited_once_with(path, {}, post=True)
+                self.assertEqual((result.status, result.message), ("ok", f"{said} #32（楼层 64），现在共 {likes} 个赞。"))
+                item, = result.items
+                self.assertEqual((item.hole_id, item.floor_id, item.excerpt, item.likes, item.liked), (32, 64, "虚构", likes, liked))
+
+    async def test_like_without_proof_is_unknown_and_never_resent(self):
+        def answer(status, body=""):
+            return AsyncMock(status=status, text=AsyncMock(return_value=body))
+
+        floor = {"id": 64, "hole_id": 32, "content": "虚构", "like": 3, "liked": True}
+        for lost in (TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502), answer(204),
+                     answer(200, "<html>Bad gateway</html>"), answer(200, "null"), answer(200, '{"message": "ok"}'),
+                     # Another floor, or one that is still not liked, proves nothing either.
+                     answer(200, json.dumps({**floor, "id": 65})), answer(200, json.dumps({**floor, "liked": False}))):
+            with self.subTest(lost=lost):
+                result, sent = await self._like(lost)
+                self.assertEqual((result.status, result.message), ("request_failed", forum_vpn.LIKE_UNKNOWN))
+                self.assertEqual(sent, ["/floors/64/like/1"])
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                patch.object(forum.live, "relay", AsyncMock(side_effect=OSError("closed"))) as relay:
+            result = await fudan_forum_like(64, confirm=True)
+        self.assertTrue(relay.await_args.kwargs["require_reply"])
+        self.assertEqual((result.status, result.message), ("request_failed", forum_vpn.LIKE_UNKNOWN))
+
+    async def test_like_refusal_is_plain_and_an_expired_sign_in_is_renewed(self):
+        def answer(status, body):
+            return AsyncMock(status=status, text=AsyncMock(return_value=json.dumps(body)))
+
+        refused, _ = await self._like(answer(404, {"message": "Not Found"}))
+        self.assertEqual(refused.status, "request_failed")
+        self.assertIn("404", refused.message)
+        self.assertNotIn("结果未知", refused.message)
+
+        result, sent = await self._like(
+            answer(401, {}), answer(200, {"access": "new-access", "refresh": "new-refresh"}),
+            answer(200, {"id": 64, "hole_id": 32, "like": 2, "liked": False}), liked=False,
+        )
+        self.assertEqual((result.status, result.items[0].liked), ("ok", False))
+        self.assertEqual(sent, ["/floors/64/like/0", forum_vpn.AUTH + "/refresh", "/floors/64/like/0"])
+
+    async def test_like_needs_webvpn(self):
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CLI": __file__}, clear=True), patch.object(forum, "run_cli") as run:
+            result = await fudan_forum_like(64, confirm=True)
+        self.assertEqual(result.status, "unsupported")
+        run.assert_not_called()
+
+    def test_likes_are_kept_and_unknown_ones_stay_unknown(self):
+        floor = {"hole_id": 32, "id": 64, "ranking": 1, "content": "虚构", "like": 3, "liked": True, "dislike": 9}
+        hole = {"id": 32, "division_id": 1, "floors": {"first_floor": floor}}
+        for operation, row in (("view", floor), ("search", floor), ("my_floors", floor), ("latest", hole),
+                               ("favorites", hole), ("subscriptions", hole), ("my_holes", hole)):
+            post, = forum.read_posts(operation, [row], 10)
+            self.assertEqual((post.likes, post.liked), (3, True))
+        for given in ({}, {"like": None, "liked": None}, {"like": "3", "liked": 1}, {"like": True}):
+            post, = forum.read_posts("view", [{"hole_id": 32, "id": 64, "content": "虚构", **given}], 10)
+            self.assertEqual((post.likes, post.liked), (None, None))
+        post, = forum.read_posts("latest", [{"id": 33, "division_id": 1}], 10)
+        self.assertEqual((post.likes, post.liked), (None, None))
+
+    def test_only_a_like_sends_the_new_fields_to_the_login_process(self):
+        reading = live.ForumQuery(source="forum", operation="latest", limit=5)
+        self.assertTrue({"floor_id", "liked"}.isdisjoint(json.loads(reading.model_dump_json())))
+        for liked in (True, False):
+            like = live.ForumQuery(source="forum", operation="like", limit=1, floor_id=64, liked=liked, confirm=True)
+            self.assertEqual(live.REQUEST.validate_json(like.model_dump_json()), like)

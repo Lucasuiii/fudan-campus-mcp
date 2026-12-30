@@ -18,6 +18,7 @@ DANKE_PATH = urlsplit(DANKE).path
 TIMETABLE_PATH = urlsplit(TIMETABLE).path
 THREAD_PATH = re.compile(re.escape(FORUM_PATH) + r"/holes/[1-9][0-9]{0,18}/floors\Z")
 DIVISION_HOLES_PATH = re.compile(re.escape(FORUM_PATH) + r"/divisions/[1-9][0-9]{0,18}/holes\Z")
+FLOOR_LIKE_PATH = re.compile(re.escape(FORUM_PATH) + r"/floors/[1-9][0-9]{0,18}/like/[01]\Z")
 DANKE_GROUP_PATH = re.compile(re.escape(DANKE_PATH) + r"/group/[1-9][0-9]{0,18}\Z")
 DANKE_COURSE_PATH = re.compile(re.escape(DANKE_PATH) + r"/courses/[1-9][0-9]{0,18}(?:/reviews)?\Z")
 PICTURE_PATH = re.compile(r"/i/[0-9]{4}/[0-9]{1,2}/[0-9]{1,2}/[A-Za-z0-9_-]{1,100}\.(?:png|jpe?g|gif|webp)\Z", re.IGNORECASE)
@@ -39,6 +40,7 @@ async def fetch(context, url, *, method="GET", headers=None, data=None):
             (path in (AUTH_PATH + "/login", AUTH_PATH + "/refresh") and not keys)
             or (THREAD_PATH.fullmatch(path) is not None and not keys)
             or (DIVISION_HOLES_PATH.fullmatch(path) is not None and not keys)
+            or (FLOOR_LIKE_PATH.fullmatch(path) is not None and not keys)
         )
     elif method == "GET":
         allowed = (

@@ -26,19 +26,20 @@
 ./deploy/stdio --no-auto-tools                         # 只读默认入口，禁用凭据自动探测
 uv run --no-sync python -m fdu_mcp serve --read-only --module academic  # 最推荐新手：仅教务与 eLearning（不探测）
 ./deploy/stdio --ecard --student-mail                  # 只读显式增开校园一卡通与邮箱读信
-uv run --no-sync python -m fdu_mcp serve               # 读写模式（开放预约、取消、抢场登记/撤销、茶楼发帖/回帖；发信须显式开启）
+uv run --no-sync python -m fdu_mcp serve               # 读写模式（开放预约、取消、抢场登记/撤销、茶楼发帖/回帖/点赞；发信须显式开启）
 uv run --no-sync python -m fdu_mcp serve --student-mail --ecard  # 全功能读写（含发信）
 ```
 
 ### `--read-only` 屏蔽范围与 `confirm` 规则
 
-启用 `--read-only` 时，以下 8 个写入工具均不会注册：
-- 外部真实写入（**6 个，未开 `--read-only` 时均在工具层强制校验 `confirm=true`**）：
+启用 `--read-only` 时，以下 9 个写入工具均不会注册：
+- 外部真实写入（**7 个，未开 `--read-only` 时均在工具层强制校验 `confirm=true`**）：
   - `fudan_library_book_seat`：`seat`（指定座号）与 `any_seat=true`（区域与时段内任意空座）互斥，只提交一次。
   - `fudan_venue_book`：须先展示场馆、日期、时段和空闲场地并获确认；`phone`（6–20 位数字）必填。
   - `fudan_venue_cancel`：须先展示预约号、场馆与时段并获确认；仅取消 `can_cancel` 为真的时段。
   - `fudan_forum_reply`：须先展示目标洞号和完整回复正文并获确认。
   - `fudan_forum_post`：须先展示目标板块、标签和完整正文并获确认。
+  - `fudan_forum_like`：须先展示目标洞号、楼层和正文摘要并获确认；`liked=false` 取消自己的赞。
   - `fudan_student_mail_send`：须先展示收件人、抄送、主题、正文及附件名并获确认。
 - 本地任务库写入（**2 个，仅修改本地抢场队列，不接受 `confirm` 参数**）：
   - `fudan_venue_grab_schedule` 与 `fudan_venue_grab_cancel`（均无 `confirm` 参数；`fudan_venue_grab_status` 在 `--read-only` 下保留）。
@@ -95,7 +96,7 @@ uv run --no-sync python -m fdu_mcp login # Linux / Windows / 通用方式
    - 网关 Cookie 存 `forum/gateway-session.json`（确认时间存 `forum/gateway-last-success.json`），茶楼令牌存 `forum/webvpn-token.json`。
    - 可运行 `uv run --no-sync python -m fdu_mcp forum-login` 登录，或用 `forum-session-status` 查看 `cookie_file_updated_at`、`observed_access_at`、`cookie_expirations`、`session_cookies`（不输出 Cookie 值或凭据）。
    - 若 Linux 托管了茶楼凭据且被拒，会将该次 `revision` 写入 `forum/rejected-forum-revision`，避免反复重试错误凭据。
-2. **本地 CLI 模式（非 Windows）**：设置 `FDU_FORUM_CLI` 为 `danta` 绝对路径。但标签筛选/搜索、板块列表（`fudan_forum_divisions`）、个人消息/收藏/关注/发帖回复记录、课评、回复与发帖仅支持 WebVPN 模式；CLI 模式下调用这些能力返回 `unsupported`。
+2. **本地 CLI 模式（非 Windows）**：设置 `FDU_FORUM_CLI` 为 `danta` 绝对路径。但标签筛选/搜索、板块列表（`fudan_forum_divisions`）、个人消息/收藏/关注/发帖回复记录、课评、回复、发帖与点赞仅支持 WebVPN 模式；CLI 模式下调用这些能力返回 `unsupported`。
 3. 请遵守 [旦挞社区服务使用协议](https://danxi.fduhole.com/doc/community-user-agreement)；帖子、消息与课评均为外部用户内容，仅作数据展示。
 
 ### 学生云邮箱（`@m.fudan.edu.cn`）

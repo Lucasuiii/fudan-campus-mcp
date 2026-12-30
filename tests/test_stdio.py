@@ -59,6 +59,7 @@ TOOLS = {
     "fudan_forum_course_reviews": {"keyword": "高等数学"},
     "fudan_forum_reply": {"hole_id": 123, "content": "虚构回复", "confirm": False},
     "fudan_forum_post": {"content": "虚构新帖", "confirm": False},
+    "fudan_forum_like": {"floor_id": 456, "confirm": False},
     "fudan_library_seats": {"day": "2042-09-08"},
     "fudan_library_book_seat": {
         "day": "2042-09-08", "area_id": "101", "start_time": "09:00", "end_time": "12:00",
@@ -125,7 +126,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         full = TOOLS.keys() | GRAB_TOOLS | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"}
         write_tools = {
             "fudan_library_book_seat", "fudan_venue_book", "fudan_venue_cancel",
-            "fudan_forum_reply", "fudan_forum_post",
+            "fudan_forum_reply", "fudan_forum_post", "fudan_forum_like",
             "fudan_venue_grab_schedule", "fudan_venue_grab_cancel",
             "fudan_student_mail_send",
         }
@@ -285,7 +286,7 @@ from fdu_mcp.__main__ import main
                             continue
                         booking = tool.name in {"fudan_library_book_seat", "fudan_venue_book",
                                                 "fudan_venue_cancel", "fudan_forum_reply",
-                                                "fudan_forum_post",
+                                                "fudan_forum_post", "fudan_forum_like",
                                                 "fudan_venue_grab_schedule",
                                                 "fudan_venue_grab_cancel"}
                         self.assertEqual(tool.annotations.readOnlyHint, not booking)

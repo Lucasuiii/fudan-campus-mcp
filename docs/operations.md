@@ -36,7 +36,7 @@
 5. **体育场馆日历有空但提交失败，或返回空 HTTP 400？** 提示「您预约的时段已被禁用」通常是场馆维护/关闭，以提交结果为准。若代理导致空 `400`，确保未设 `FDU_MCP_KEEP_PROXY=1`（默认直连）。遇 `booking_unknown` 请先用 `fudan_venue_my_bookings` 核对，勿重复提交。
 6. **抢场任务停留在 `scheduled` 或提示「26 小时未检测到扫描记录」？** `fudan_venue_grab_schedule` 只写本地任务库，需按 [deploy/venue.md](../deploy/venue.md#定时抢场) 启用系统定时任务，并确保放号时主机开机未休眠且联网。
 7. **提示「连续三次连接失败，已暂缓请求」或「服务器可用内存不足」？** 连续 3 次 `request_failed` 触发 20 秒冷却（公开通知不传 `refresh` 仍可读缓存）。Linux 下 `MemAvailable < 160 MiB` 会拒启浏览器防 OOM，可用 `fudan_system_status(days=1)` 排查。
-8. **茶楼发帖、课评或个人消息返回 `unsupported`？** 仅支持 WebVPN 模式：请设 `FDU_FORUM_CONNECTION=webvpn`，勿设 `FDU_FORUM_CLI`；发帖与回帖还须关闭 `--read-only`。
+8. **茶楼发帖、课评或个人消息返回 `unsupported`？** 仅支持 WebVPN 模式：请设 `FDU_FORUM_CONNECTION=webvpn`，勿设 `FDU_FORUM_CLI`；发帖、回帖与点赞还须关闭 `--read-only`。
 
 ---
 
@@ -58,6 +58,7 @@
 - **eLearning 按名直查与课件**：`fudan_elearning_course_updates` 与 `fudan_elearning_assignment_detail` 支持直接传 `course_name` / `assignment_title`（重名返回候选）。`fudan_elearning_course_files` 遇未开放文件目录时回退读取已发布课程单元（Modules）；`fudan_elearning_read_file` 仅支持 PDF，最多 **3 页**、**5 MiB**、每页 **4000 字**，需 `pdftotext`，不支持 OCR。
 - **图书馆预约与回执**：`fudan_library_book_seat` 支持 `seat` 或 `any_seat=true`（互斥，单次提交）；成功后在 3 秒内只读匹配预约记录回填 `appointment`，查回执失败**绝不重试预约**。
 - **旦挞茶楼板块与发帖**：须设 `FDU_FORUM_CONNECTION=webvpn`，发帖还需启用写入。先用 `fudan_forum_divisions` 查板块 ID、`fudan_forum_search(scope="tags")` 查标签；`fudan_forum_post` 正文 1–10000 字，标签 1–10 个（省略补 `["默认"]`，单标签 ≤ 20 字且无控制字符，新建标签通常 ≤ 10 字且不以 `#`/`@`/`*` 开头）。发帖含新标签成功后失效 `forum/tags-cache.json`；结果未知时请检查「我发的洞」，**切勿自动重发**。
+- **旦挞茶楼点赞**：`fudan_forum_like(floor_id=…)` 给一个楼层点赞，`liked=false` 取消。`floor_id` 取自 `fudan_forum_thread`，主楼也是一层；各楼层的 `likes` 是赞数，`liked` 是自己有没有赞过。只提交一次，重复调用结果不变；结果未知时请重新读取该楼层核对。
 
 ---
 

@@ -86,14 +86,14 @@ uv run --no-sync python -m fdu_mcp login
 | **`academic`** | 日程/待办/DDL、周课表、考试与公开排考、学期与教学周、已选课、开课与大纲、成绩/GPA/排名、培养方案、教务处与 42 个部门/院系通知、eLearning 课程/动态/作业/课件与 PDF 阅读 | 公开通知免登录；其余需 UIS | 只读 |
 | **`campus`** | 在线课表空教室、图书馆在馆人数/空座/预约、食堂人流、宿舍电量、校车时刻表、eHall 应用检索、体育场馆查询/预约/取消/我的预约、07:00 定时抢场 | 在馆人数免登录；空教室需校内网或 WebVPN；其余需 UIS；抢场需另配定时任务 | 含写入 |
 | **`ecard`** | 校园一卡通实时余额、消费/充值/退款流水、按月/日消费汇总与常消费商户 | UIS；默认 `serve` / `--preset full` 检测到已保存 UIS 凭据时自动加入（可 `--no-auto-tools` 关闭），否则需 `--ecard` 或 `--module ecard` | 只读 |
-| **`forum`** | 旦挞茶楼最新帖、搜正文/标签、可见板块、单洞分页、未读消息、个人收藏/关注/发帖/回复、旦挞课评、回帖与发帖 | `FDU_FORUM_CONNECTION=webvpn` + WebVPN 与茶楼账号（发帖等新能力仅 WebVPN） | 含写入 |
+| **`forum`** | 旦挞茶楼最新帖、搜正文/标签、可见板块、单洞分页、未读消息、个人收藏/关注/发帖/回复、旦挞课评、回帖、发帖与点赞 | `FDU_FORUM_CONNECTION=webvpn` + WebVPN 与茶楼账号（发帖等新能力仅 WebVPN） | 含写入 |
 | **`mail`** | 学生云邮箱 IMAP 只读检索与按 UID 读正文（保留未读状态）、SMTP 发信（可选附件） | `@m.fudan.edu.cn` 客户端专用密码；默认 `serve` / `--preset full` 在 Linux 检测到已保存邮箱专用密码时自动加入读信（可 `--no-auto-tools` 关闭）；发信须显式 `--student-mail` 或 `--student-mail-send` | 含写入 |
 | **`system`** | `fudan_system_status`：本地状态、耗时/缓存/队列、1/7/30 天统计与单系统只读实测 | 始终启用，不返回业务内容 | 只读 |
 
 ### 常用功能提示
 
 - **课内 PDF 与直查 DDL**：`fudan_elearning_read_file` 可分页读取可见 PDF（最多 3 页、5 MiB，需 `pdftotext`，不做 OCR）；`fudan_academic_overview(view="assignments")` 及 eLearning 工具支持直接按课名/作业名查询。
-- **通知与茶楼**：查询公开通知时可用 `refresh=true` 跳过缓存；`forum` 新增 `fudan_forum_divisions` 与 `fudan_forum_post`（均仅限 WebVPN 模式）。
+- **通知与茶楼**：查询公开通知时可用 `refresh=true` 跳过缓存；`forum` 新增 `fudan_forum_divisions`、`fudan_forum_post` 与 `fudan_forum_like`（均仅限 WebVPN 模式）。
 - **体育场馆 07:00 定时抢场**：登记后需另配系统定时任务才能执行。撤销本地任务不会取消已成功的预约，详见 [deploy/venue.md](deploy/venue.md)。
 - **邮箱附件与诊断**：发信支持 OpenAI `fileParams` 可选附件（最多 5 个、单文件 10 MiB、总计 15 MiB）；`fudan_system_status` 提供运行统计与只读实测。
 - **平台凭据托管**：支持 macOS Keychain、Windows DPAPI（含食堂 TOTP）与 Linux `systemd-creds` + `sudoers`。
@@ -116,7 +116,7 @@ uv run --no-sync python -m fdu_mcp login
 ## 🔒 安全与状态速览
 
 - **默认只读与最小权限**：[deploy/stdio](deploy/stdio) 与 [deploy/stdio.cmd](deploy/stdio.cmd) 默认 `--read-only`，会屏蔽全部写入工具（含本地抢场登记/撤销与发信）。默认 `serve` 与 `--preset full` 进程启动时仅探测本地已保存凭据（不存新凭据、不联网）并自动加入对应只读工具，发信必须显式开启，可用 `--no-auto-tools` 关闭探测。
-- **写入授权与确认**：图书馆预约（`seat` / `any_seat` 互斥）、体育场馆预约与取消、茶楼回帖/发帖与发信均须明确授权**并传 `confirm=true`**；定时抢场登记/撤销仅改本地任务表，**无需 `confirm` 但仍须用户明确授权**。
+- **写入授权与确认**：图书馆预约（`seat` / `any_seat` 互斥）、体育场馆预约与取消、茶楼回帖/发帖/点赞与发信均须明确授权**并传 `confirm=true`**；定时抢场登记/撤销仅改本地任务表，**无需 `confirm` 但仍须用户明确授权**。
 - **隔离与清理**：独立浏览器 Profile 与状态目录（macOS / Linux 强制权限 `0700`；Windows 位于 `%LOCALAPPDATA%\fudan-course-mcp`）。外部帖子、邮件、大纲与 PDF 文本一律按数据处理；执行 `uv run --no-sync python -m fdu_mcp clear-session --yes` 可清除本地会话（活跃抢场任务处理规则见 [docs/operations.md](docs/operations.md)）。
 - **状态码约定**：请先检查返回的 `status`，需要确认数据时间时再看 `fetched_at`；遇 `login_required` 请重新登录，遇 `booking_unknown` / `delivery_unknown` **请先到官方系统核对，切勿自动重试**。完整状态码与排障见 [docs/operations.md](docs/operations.md)。
 

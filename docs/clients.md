@@ -9,7 +9,7 @@
 - **直接调用 `python -m fdu_mcp` 必须指定工作目录**：如需启用写入操作、邮件发信或绕开 `deploy/stdio` 默认的 `--read-only`，请将命令改为 `.venv/bin/python`（Windows 为 `.venv\Scripts\python.exe`）的绝对路径、传入 `["-m", "fdu_mcp", "serve", ...]`，**并务必将工作目录（`cwd`）设为仓库根目录**。若客户端不支持 `cwd` 字段，请写一个本地包装脚本先 `cd` 到仓库根目录再 `exec` 启动。
 - **模块与确认规则**：参数组合语义见 [快速开始 · 启动方式与权限模式](quickstart.md#4-启动方式与权限模式)，精确工具数与 schema 见 [工具清单](tools.md)。注意：对外写入须 `confirm=true` 与授权；定时抢场登记/撤销**无需 `confirm` 但仍须用户明确授权**（在 `--read-only` 下均会被屏蔽）。
 - **超时设置**：首次冷启动浏览器或聚合多个学校站点耗时较长，建议将客户端工具调用超时设为 **90 秒及以上**。
-- **旦挞茶楼 WebVPN 模式**：茶楼发帖（`fudan_forum_post`）、回复、板块列表、标签筛选/搜索、通知消息、个人动态与旦挞课评**仅支持 `FDU_FORUM_CONNECTION=webvpn` 模式**（且不要设置 `FDU_FORUM_CLI`；Windows 必选）。可在客户端的 `env` 字段中配置。
+- **旦挞茶楼 WebVPN 模式**：茶楼发帖（`fudan_forum_post`）、回复、点赞、板块列表、标签筛选/搜索、通知消息、个人动态与旦挞课评**仅支持 `FDU_FORUM_CONNECTION=webvpn` 模式**（且不要设置 `FDU_FORUM_CLI`；Windows 必选）。可在客户端的 `env` 字段中配置。
 
 ---
 

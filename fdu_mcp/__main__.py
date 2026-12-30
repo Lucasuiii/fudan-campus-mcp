@@ -644,6 +644,20 @@ async def fudan_forum_post(
     )
 
 
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": True, "openWorldHint": True})
+async def fudan_forum_like(
+    floor_id: Annotated[ForumID, Field(description="楼层号，不是洞号，取自 fudan_forum_thread 等返回的 floor_id。主楼也是一层。")],
+    liked: Annotated[StrictBool, Field(description="true 为点赞，false 为取消自己的赞。")] = True,
+    confirm: StrictBool = False,
+) -> forum.ForumResult:
+    """给旦挞茶楼的一个楼层点赞，或取消自己的赞。重复调用结果不变；对该楼层点过踩的，踩会一并撤掉。点赞使用绑定复旦账号的社区身份，必须先向用户展示目标洞号、楼层和正文摘要，得到明确确认后才传 confirm=true。"""
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="like", limit=1, floor_id=floor_id, liked=liked, confirm=confirm),
+        ["like", str(floor_id)],
+    )
+
+
 @server.tool(annotations=READ_ONLY)
 async def fudan_system_status(
     probe: Literal["academic", "library", "canteen", "elearning", "venue", "forum", "ecard"] | None = None,
@@ -672,7 +686,7 @@ TOOL_MODULES = {
     "forum": (
         fudan_forum_latest, fudan_forum_search, fudan_forum_divisions, fudan_forum_thread,
         fudan_forum_picture, fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews,
-        fudan_forum_reply, fudan_forum_post,
+        fudan_forum_reply, fudan_forum_post, fudan_forum_like,
     ),
     "mail": (fudan_student_inbox, fudan_student_mail_read, fudan_student_mail_send),
     "ecard": (fudan_ecard,),
@@ -722,6 +736,7 @@ def configure_tools(args):
         allowed.discard(fudan_venue_cancel)
         allowed.discard(fudan_forum_reply)
         allowed.discard(fudan_forum_post)
+        allowed.discard(fudan_forum_like)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:

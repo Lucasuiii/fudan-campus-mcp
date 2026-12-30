@@ -15,7 +15,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 日常预设 | `serve --preset daily` | 9 | 9 | 0 |
 | 选课预设 | `serve --preset selection` | 8 | 8 | 0 |
 | 教务预设 | `serve --preset academic` | 19 | 19 | 0 |
-| 默认预设 | `serve --preset full` | 44 | 37 | 7 |
+| 默认预设 | `serve --preset full` | 45 | 37 | 8 |
 | 只读 · 仅教务与 eLearning | `serve --read-only --module academic` | 19 | 19 | 0 |
 | 只读 · 教务与校园空间 | `serve --read-only --module academic --module campus` | 29 | 29 | 0 |
 | 只读 · 仅校园空间 | `serve --read-only --module campus` | 11 | 11 | 0 |
@@ -27,11 +27,11 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 只读 · 默认 + 校园一卡通 | `serve --read-only --ecard` | 38 | 38 | 0 |
 | 只读 · 默认 + 学生云邮箱 | `serve --read-only --student-mail` | 39 | 39 | 0 |
 | 只读 · 全部只读（含邮箱与一卡通） | `serve --read-only --student-mail --ecard` | 40 | 40 | 0 |
-| 读写 · 默认入口 | `serve` | 44 | 37 | 7 |
-| 读写 · 默认 + 校园一卡通 | `serve --ecard` | 45 | 38 | 7 |
-| 读写 · 默认 + 学生云邮箱 | `serve --student-mail` | 47 | 39 | 8 |
+| 读写 · 默认入口 | `serve` | 45 | 37 | 8 |
+| 读写 · 默认 + 校园一卡通 | `serve --ecard` | 46 | 38 | 8 |
+| 读写 · 默认 + 学生云邮箱 | `serve --student-mail` | 48 | 39 | 9 |
 | 读写 · 仅学生云邮箱（含发信） | `serve --module mail --student-mail` | 4 | 3 | 1 |
-| 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 48 | 40 | 8 |
+| 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 49 | 40 | 9 |
 
 > 表中数量以未保存凭据为准。默认和 full 模式可自动增加一卡通查询（1 项）及邮箱查询（2 项），可用 `--no-auto-tools` 关闭。
 >
@@ -43,7 +43,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `academic`（教务与 eLearning） | 18 | 18 | 0 | 18 | 18 |
 | `campus`（校园空间与生活服务） | 15 | 10 | 5 | 15 | 10 |
-| `forum`（旦挞茶楼与课评） | 10 | 8 | 2 | 10 | 8 |
+| `forum`（旦挞茶楼与课评） | 11 | 8 | 3 | 11 | 8 |
 | `mail`（学生云邮箱） | 3 | 2 | 1 | 0 | 0 |
 | `ecard`（校园一卡通） | 1 | 1 | 0 | 0 | 0 |
 | `system`（服务状态与诊断） | 1 | 1 | 0 | 1 | 1 |
@@ -420,7 +420,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | :--- | :--- | :---: | :--- | :--- |
 | `task_id` | `string` | 必填 | — | — |
 
-### forum · 旦挞茶楼与课评（10）
+### forum · 旦挞茶楼与课评（11）
 
 #### `fudan_forum_latest`
 
@@ -531,6 +531,17 @@ uv run --no-sync python scripts/generate_tools.py --check
 | `content` | `string` | 必填 | — | 长度 1..10000；要发布的纯文本或 Markdown 帖子正文（上限 10000 字）。 |
 | `tags` | `array<string> \| null` | 可选 | `null` | 项数 ≤ 10；元素长度 1..20；帖子标签列表，1–10 个；省略或留空自动补「默认」。新建标签上限 10 字且不能以 #/@/* 开头。 |
 | `division_id` | `integer` | 可选 | `1` | 范围 &gt; 0 且 ≤ 9223372036854775807 |
+| `confirm` | `boolean` | 可选 | `false` | — |
+
+#### `fudan_forum_like`
+
+- **权限**：写入
+- **说明**：给旦挞茶楼的一个楼层点赞，或取消自己的赞。重复调用结果不变；对该楼层点过踩的，踩会一并撤掉。点赞使用绑定复旦账号的社区身份，必须先向用户展示目标洞号、楼层和正文摘要，得到明确确认后才传 confirm=true。
+
+| 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
+| :--- | :--- | :---: | :--- | :--- |
+| `floor_id` | `integer` | 必填 | — | 范围 &gt; 0 且 ≤ 9223372036854775807；楼层号，不是洞号，取自 fudan_forum_thread 等返回的 floor_id。主楼也是一层。 |
+| `liked` | `boolean` | 可选 | `true` | true 为点赞，false 为取消自己的赞。 |
 | `confirm` | `boolean` | 可选 | `false` | — |
 
 ### mail · 学生云邮箱（3）

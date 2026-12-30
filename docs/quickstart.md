@@ -99,7 +99,7 @@ uv run --no-sync python -m fdu_mcp login
   uv run --no-sync python -m fdu_mcp forum-session-status
   ```
 
-  > 茶楼发帖（`fudan_forum_post`）、回复、板块列表、标签筛选/搜索、通知消息、个人动态与旦挞课评均**仅支持 `FDU_FORUM_CONNECTION=webvpn` 模式**（且不要设置 `FDU_FORUM_CLI`）。Windows 暂不支持本地 `danta` CLI。
+  > 茶楼发帖（`fudan_forum_post`）、回复、点赞、板块列表、标签筛选/搜索、通知消息、个人动态与旦挞课评均**仅支持 `FDU_FORUM_CONNECTION=webvpn` 模式**（且不要设置 `FDU_FORUM_CLI`）。Windows 暂不支持本地 `danta` CLI。
 
 - **保持与重登**：关闭专用浏览器后，只要学校会话仍有效即可直接查询。若遇到 `login_required` 且未配置自动重登或触发验证码/二次验证，重新运行对应 `login` 命令人工完成即可。自动重登（macOS Keychain、Windows DPAPI / TOTP、Linux `systemd-creds`）与 `clear-session --yes` 见 [认证与凭据](authentication.md)。
 
@@ -144,7 +144,7 @@ uv run --no-sync python -m fdu_mcp login
 
 以下规则对应 `fdu_mcp/__main__.py` 的 `configure_tools` 与 `grab.register`：
 
-- **`--read-only`**：移除全部写入工具（图书馆预约、体育场馆预约/取消、定时抢场登记/撤销、茶楼回帖与发帖、邮件发送），并在定时抢场工具中仅保留查询状态（`fudan_venue_grab_status`）。
+- **`--read-only`**：移除全部写入工具（图书馆预约、体育场馆预约/取消、定时抢场登记/撤销、茶楼回帖、发帖与点赞、邮件发送），并在定时抢场工具中仅保留查询状态（`fudan_venue_grab_status`）。
 - **`--module <模块>`**（可重复，可选值：`academic`、`campus`、`forum`、`mail`、`ecard`）：指定后**不探测**已保存凭据。未指定模块或预设（或使用 `--preset full`）时默认加载 `academic`、`campus`、`forum`，并按已保存凭据自动加入只读 `ecard` 与（Linux）`mail` 读信。`fudan_system_status` 始终注册；`fudan_venue_grab_status` 在默认模式、`full` 预设或显式选择 `campus` 模块时注册。
 - **`--no-auto-tools`**：在默认 `serve` 或 `--preset full` 下禁用凭据自动探测（显式扩展开关不受影响）。
 - **`--ecard`**：在当前模块集合上显式增开 `ecard` 模块（即使 `--module` 未列出 `ecard` 也会加入）。
@@ -166,11 +166,11 @@ uv run --no-sync python -m fdu_mcp login
 | **只读 · 默认 + 校园一卡通** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --ecard` | 显式增开饭卡余额、流水与汇总（适合未探测或需强制开启时） |
 | **只读 · 仅校园一卡通** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module ecard` | 仅校园一卡通工具 |
 | **只读 · 含邮箱与饭卡** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --student-mail --ecard` | 开放全部只读工具（邮箱仅收件箱检索与读信） |
-| **读写 · 含预约与茶楼发布** | `.venv/bin/python -m fdu_mcp serve`（须设 `cwd` 为仓库根目录） | 在默认模块上开放预约、取消、茶楼回帖/发帖与定时抢场登记/撤销（见下方确认规则） |
+| **读写 · 含预约与茶楼发布** | `.venv/bin/python -m fdu_mcp serve`（须设 `cwd` 为仓库根目录） | 在默认模块上开放预约、取消、茶楼回帖/发帖/点赞与定时抢场登记/撤销（见下方确认规则） |
 | **读写 · 全功能（含发信与饭卡）** | `.venv/bin/python -m fdu_mcp serve --student-mail --ecard`（须设 `cwd` 为仓库根目录） | 开放全部模块读写能力 |
 
 > **写入确认规则**：
-> - 对外写入（`fudan_library_book_seat`、`fudan_venue_book`、`fudan_venue_cancel`、`fudan_forum_reply`、`fudan_forum_post`、`fudan_student_mail_send`）须先取得用户明确授权**并传 `confirm=true`**。
+> - 对外写入（`fudan_library_book_seat`、`fudan_venue_book`、`fudan_venue_cancel`、`fudan_forum_reply`、`fudan_forum_post`、`fudan_forum_like`、`fudan_student_mail_send`）须先取得用户明确授权**并传 `confirm=true`**。
 > - 定时抢场登记/撤销（`fudan_venue_grab_schedule`、`fudan_venue_grab_cancel`）仅修改本地任务表，**无需 `confirm=true`，但仍须用户明确授权**（如明确场地、时段或待撤销任务）；在 `--read-only` 下同样会被屏蔽。
 >
 > Windows 下将 `deploy/stdio` 替换为 `deploy\stdio.cmd`，将 `.venv/bin/python` 替换为 `.venv\Scripts\python.exe`。

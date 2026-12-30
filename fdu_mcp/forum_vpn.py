@@ -23,6 +23,7 @@ MISSING_VPN = webvpn_cas.MANUAL
 MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
 REPLY_UNKNOWN = "回复结果未知，请检查原帖，不要自动重发。"
 POST_UNKNOWN = "发帖结果未知，请检查「我发的洞」，不要自动重发。"
+LIKE_UNKNOWN = "点赞结果未知，请重新读取该楼层，看 liked 是否已变。"
 VPN_AUTO_LOCK = asyncio.Lock()
 
 
@@ -39,8 +40,11 @@ class Unclear(SourceError):
 
 
 def publish_unknown(url: str) -> str:
-    if campus_gateway.DIVISION_HOLES_PATH.fullmatch(urlsplit(url).path):
+    path = urlsplit(url).path
+    if campus_gateway.DIVISION_HOLES_PATH.fullmatch(path):
         return POST_UNKNOWN
+    if campus_gateway.FLOOR_LIKE_PATH.fullmatch(path):
+        return LIKE_UNKNOWN
     return REPLY_UNKNOWN
 
 
@@ -249,7 +253,7 @@ async def with_vpn(context, root, url, **kwargs):
         try:
             return await request_json(context, url, **kwargs)
         except (Unclear, browser.BrowserError, OSError, TimeoutError):
-            # Signing in and refreshing also post, but only replies and new holes publish anything.
+            # Signing in and refreshing also post, but only replies, new holes and likes change the forum.
             if post and not url.startswith(AUTH):
                 raise SourceError("request_failed", publish_unknown(url)) from None
             raise
