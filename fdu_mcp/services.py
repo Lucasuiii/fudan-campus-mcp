@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import sys
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import browser as b
-from . import http_session, jwgl_cas, live
+from . import http_session, jwgl_cas, live, public_cache, runtime
 from . import parsers as p
 from . import published_exams
 
@@ -224,14 +225,80 @@ async def timetable_page(context, page, base: str, *, root=None):
     return html
 
 
-async def timetable_terms(context, page, base: str, *, root=None):
+def _seed_terms(root, scope, terms, now):
+    from . import academic
+    for name, build in (
+        ("fudan_jw_semesters", lambda: academic.semester_result(*terms, now)),
+        ("fudan_jw_teaching_week", lambda: academic.week_from_terms(*terms, now.date(), None)),
+    ):
+        with suppress(sqlite3.Error, OSError, p.SourceError, ValueError, TypeError, AttributeError):
+            result = build()
+            if result.status == "ok" and result.fetched_at:
+                public_cache.exchange(root, (name, "{}"), result.model_dump_json(exclude_none=True),
+                                      public_cache.TTL[name], scope=scope, seed=True)
+
+
+async def timetable_terms(context, page, base: str, *, root=None, seed=True):
+    scope = public_cache.academic_scope(root) if seed and root and runtime.managed.get() else None
     terms = None
     if page is None and base + b.TIMETABLE_PATH == jwgl_cas.TIMETABLE and isinstance(context, SimpleNamespace):
         terms = vars(context).pop("verified_terms", None)
     if terms is None:
         html = await timetable_page(context, page, base, root=root)
         terms = p.semester_entries(html)
+    if scope:
+        await asyncio.to_thread(_seed_terms, root, scope, terms, datetime.now(p.TZ))
     return terms
+
+
+def _validated_terms(root):
+    """Only use an unambiguous, current term for a subsequent live print-data request."""
+    from . import academic
+    name = "fudan_jw_semesters"
+    with suppress(OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+        scope = public_cache.academic_scope(root)
+        if not scope:
+            return None
+        hit = public_cache.exchange(root, (name, "{}"), ttl=public_cache.TTL[name], scope=scope)
+        if not hit or public_cache.academic_scope(root) != scope:
+            return None
+        result = academic.Result.model_validate(hit[1])
+        now = datetime.now(p.TZ)
+        if (not result.fetched_at or result.day != now.date() or result.fetched_at.date() != result.day
+                or not 0 <= (now - result.fetched_at).total_seconds() < public_cache.TTL[name]):
+            return None
+        terms = result.semesters or []
+        current, = [term for term in terms if term.current]
+        start = current.teaching_start
+        if (current.id != result.semester_id or not current.id.isascii() or not current.id.isdigit()
+                or not start or start.weekday() != 0 or start > result.day
+                or any(t is not current and t.teaching_start and start <= t.teaching_start <= result.day
+                       for t in terms)):
+            return None
+        week = academic.week_result(result.day, current.id, start, current.end_date).week
+        if week and week <= 53 and week == result.week:
+            return (current.id, start, week), terms
+    return None
+
+
+def _reuse_allowed(context, page, base, root):
+    return (page is None and root and runtime.managed.get() and base == b.JWGL
+            and not runtime.refreshing.get() and not getattr(context, "verified_terms", None))
+
+
+async def student_terms(context, page, base, root):
+    """Reuse only dated public term metadata. Identity always comes from live print-data."""
+    if _reuse_allowed(context, page, base, root):
+        hit = await asyncio.to_thread(_validated_terms, root)
+        if hit:
+            (current, _, _), terms = hit
+            names = {t.id: {"name": t.name} for t in terms
+                     if t.name and t.name.strip() and t.id.isascii() and t.id.isdigit()}
+            if len(names) == len(terms):
+                return current, names
+    terms = await timetable_terms(context, page, base, root=root)
+    current, _ = p.resolve_semester(*terms)
+    return current, terms[1]
 
 
 async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
